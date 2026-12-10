@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Literal, Optional, Set
 
+from backend.config import settings
 from backend.database import get_db_connection
 from backend.graph_store import KnowledgeGraphStore
 from backend.schemas import CitationItem, CommunityView, GraphPathCitation
@@ -39,10 +40,12 @@ def route_query_strategy(
 
     if is_global and not is_multihop:
         return "global"
-    if is_multihop and not is_global:
+    if is_multihop:
         return "hybrid"
-    if is_global and is_multihop:
-        return "hybrid"
+    if len(question.split()) <= 10 and re.search(
+        r"\b(who|what|where|when|which|siapa|apa|dimana|kapan)\b", question, re.IGNORECASE
+    ):
+        return "local"
     return "hybrid"
 
 
@@ -73,6 +76,7 @@ def execute_hybrid_retrieval(
             vector_only=True,
             db_path=db_path,
         )
+        min_sim = float(settings.similarity_threshold)
         citations = [
             CitationItem(
                 citation_id=f"cit-{idx:02d}",
@@ -81,12 +85,12 @@ def execute_hybrid_retrieval(
                 chunk_id=str(c["chunk_id"]),
                 page_number=int(c["page_number"]),  # type: ignore[arg-type]
                 section_title=str(c["section_title"]),
-                evidence_quote=str(c["text"])[:450],
+                evidence_quote=str(c["text"])[:1200],
                 relevance_score=float(c["relevance_score"]),  # type: ignore[arg-type]
                 retrieval_source="vector_search",
             )
             for idx, c in enumerate(chunk_hits, start=1)
-            if float(c["relevance_score"]) >= 0.08  # type: ignore[arg-type]
+            if float(c["relevance_score"]) >= min_sim  # type: ignore[arg-type]
         ]
         return {
             "routed_strategy": "vector_only",
@@ -130,18 +134,19 @@ def execute_hybrid_retrieval(
     seen_chunk_ids: Set[str] = set()
     merged_chunks: List[Dict[str, object]] = []
 
+    min_sim = float(settings.similarity_threshold)
     for c in chunk_hits:
         cid = str(c["chunk_id"])
         boost = 0.18 if cid in graph_chunk_ids else 0.0
         c["relevance_score"] = round(min(1.0, float(c["relevance_score"]) + boost), 4)  # type: ignore[arg-type]
         if cid in graph_chunk_ids:
             c["retrieval_source"] = "hybrid_vector+bm25+graph"
-        if float(c["relevance_score"]) >= 0.08 or int(c.get("matched_query_terms", 0)) >= 1:  # type: ignore[arg-type]
+        if float(c["relevance_score"]) >= min_sim or int(c.get("matched_query_terms", 0)) >= 1:  # type: ignore[arg-type]
             seen_chunk_ids.add(cid)
             merged_chunks.append(c)
 
     # 4. Fetch any multi-hop provenance chunks discovered ONLY via graph traversal
-    # strictly within the caller's authorized doc_ids scope!
+    # strictly within the caller's authorized doc_ids scope and completed documents!
     missing_graph_chunks = [cid for cid in graph_chunk_ids if cid not in seen_chunk_ids]
     if missing_graph_chunks and (doc_ids is None or len(doc_ids) > 0):
         with get_db_connection(db_path) as conn:
@@ -157,7 +162,7 @@ def execute_hybrid_retrieval(
                 SELECT c.chunk_id, c.doc_id, c.page_number, c.section_title, c.text, d.filename
                 FROM chunks c
                 JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id
-                WHERE c.tenant_id = ? AND c.chunk_id IN ({placeholders}){doc_acl_sql}
+                WHERE c.tenant_id = ? AND d.status = 'completed' AND c.chunk_id IN ({placeholders}){doc_acl_sql}
                 """,
                 params,
             ).fetchall()
@@ -177,6 +182,9 @@ def execute_hybrid_retrieval(
 
     merged_chunks.sort(key=lambda x: float(x["relevance_score"]), reverse=True)  # type: ignore[arg-type]
     merged_chunks = merged_chunks[: top_k_chunks + 2]
+    graph_linked_retained = sum(
+        1 for c in merged_chunks if str(c["retrieval_source"]) == "graph_multi_hop_provenance"
+    )
 
     citations = [
         CitationItem(
@@ -186,7 +194,7 @@ def execute_hybrid_retrieval(
             chunk_id=str(c["chunk_id"]),
             page_number=int(c["page_number"]),  # type: ignore[arg-type]
             section_title=str(c["section_title"]),
-            evidence_quote=str(c["text"])[:480],
+            evidence_quote=str(c["text"])[:1200],
             relevance_score=float(c["relevance_score"]),  # type: ignore[arg-type]
             retrieval_source=str(c["retrieval_source"]),
         )
@@ -195,7 +203,7 @@ def execute_hybrid_retrieval(
 
     explanation = (
         f"Routed to '{routed}' strategy: retrieved {len(citations)} evidence chunk(s) "
-        f"(including {len(missing_graph_chunks)} multi-hop graph-linked chunk(s)), "
+        f"(including {graph_linked_retained} multi-hop graph-linked chunk(s)), "
         f"{len(graph_paths)} knowledge graph path(s) (max_hops={max_hops}), and "
         f"{len(communities_used)} community summary cluster(s)."
     )

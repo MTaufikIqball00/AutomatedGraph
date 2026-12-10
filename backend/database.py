@@ -5,11 +5,15 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 from backend.config import settings
+
+_WRITABLE_DIR_CACHE: dict[str, bool] = {}
+_DB_PATH_LOCK = threading.Lock()
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -215,6 +219,15 @@ CREATE TABLE IF NOT EXISTS runtime_settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tenant_runtime_settings (
+    tenant_id TEXT NOT NULL,
+    setting_key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT 'system',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, setting_key)
+);
+
 CREATE TABLE IF NOT EXISTS communities (
     community_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
@@ -289,21 +302,28 @@ def get_db_path(custom_path: str | None = None) -> Path:
         except Exception:
             return tmp_db
 
-    # Standard environment: verify write access to target directory
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        test_file = target.parent / ".write_test"
-        try:
-            test_file.touch()
-            test_file.unlink()
-        except OSError:
+    # Standard environment: verify write access once per parent directory using a unique temp file
+    parent_key = str(target.parent.resolve()) if target.parent.exists() else str(target.parent)
+    with _DB_PATH_LOCK:
+        cached = _WRITABLE_DIR_CACHE.get(parent_key)
+        if cached is False:
             tmp_db = Path(tempfile.gettempdir()) / "graphrag.db"
             tmp_db.parent.mkdir(parents=True, exist_ok=True)
             return tmp_db
-    except OSError:
-        tmp_db = Path(tempfile.gettempdir()) / "graphrag.db"
-        tmp_db.parent.mkdir(parents=True, exist_ok=True)
-        return tmp_db
+        if cached is True:
+            return target
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=str(target.parent), prefix=".write_probe_", delete=True
+            ):
+                pass
+            _WRITABLE_DIR_CACHE[parent_key] = True
+        except OSError:
+            _WRITABLE_DIR_CACHE[parent_key] = False
+            tmp_db = Path(tempfile.gettempdir()) / "graphrag.db"
+            tmp_db.parent.mkdir(parents=True, exist_ok=True)
+            return tmp_db
 
     return target
 
@@ -366,12 +386,18 @@ def init_db(custom_path: str | None = None) -> None:
 
 
 @contextmanager
-def get_db_connection(custom_path: str | None = None) -> Iterator[sqlite3.Connection]:
+def get_db_connection(
+    custom_path: str | None = None,
+    immediate: bool = False,
+) -> Iterator[sqlite3.Connection]:
     """Provide a transactional SQLite connection with Row factory and foreign keys enabled."""
     db_path = get_db_path(custom_path)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000;")
     conn.execute("PRAGMA foreign_keys = ON;")
+    if immediate:
+        conn.execute("BEGIN IMMEDIATE;")
     try:
         yield conn
         conn.commit()

@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import re
 import sqlite3
-from collections import Counter
+import threading
+from collections import Counter, deque
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -68,7 +70,9 @@ class KnowledgeGraphStore:
 
     _GRAPH_CACHE: Dict[Tuple[str, str, Optional[Tuple[str, ...]]], Tuple[int, nx.MultiDiGraph]] = {}
     _WRITE_VERSIONS: Dict[Tuple[str, str], int] = {}
+    _CACHE_LOCK = threading.RLock()
     _MAX_CACHE_ENTRIES = 32
+    _MAX_VERSION_ENTRIES = 256
 
     def __init__(self, db_path: Optional[str] = None) -> None:
         self.db_path = db_path
@@ -79,42 +83,54 @@ class KnowledgeGraphStore:
     def _invalidate_graph_cache(self, tenant_id: str) -> None:
         db_key = self._resolved_db_key()
         vk = (db_key, tenant_id)
-        self._WRITE_VERSIONS[vk] = self._WRITE_VERSIONS.get(vk, 0) + 1
-        stale_keys = [k for k in self._GRAPH_CACHE if k[0] == db_key and k[1] == tenant_id]
-        for k in stale_keys:
-            self._GRAPH_CACHE.pop(k, None)
+        with self._CACHE_LOCK:
+            if len(self._WRITE_VERSIONS) >= self._MAX_VERSION_ENTRIES and vk not in self._WRITE_VERSIONS:
+                oldest_vk = next(iter(self._WRITE_VERSIONS))
+                self._WRITE_VERSIONS.pop(oldest_vk, None)
+            self._WRITE_VERSIONS[vk] = self._WRITE_VERSIONS.get(vk, 0) + 1
+            stale_keys = [k for k in self._GRAPH_CACHE if k[0] == db_key and k[1] == tenant_id]
+            for k in stale_keys:
+                self._GRAPH_CACHE.pop(k, None)
 
-    def load_resolution_decisions(self, tenant_id: str) -> Dict[str, Dict[str, object]]:
-        """Load persisted entity resolution decisions (`merged` / `kept_distinct`) for a tenant."""
+    def _load_resolution_decisions_from_conn(
+        self, conn: sqlite3.Connection, tenant_id: str
+    ) -> Dict[str, Dict[str, object]]:
         decisions: Dict[str, Dict[str, object]] = {}
         try:
-            with get_db_connection(self.db_path) as conn:
-                rows = conn.execute(
-                    """
-                    SELECT pair_signature, entity_type, key_a, key_b, decision, canonical_key, decided_by, decided_at
-                    FROM entity_resolution_decisions
-                    WHERE tenant_id = ?
-                    """,
-                    (tenant_id,),
-                ).fetchall()
+            rows = conn.execute(
+                """
+                SELECT pair_signature, entity_type, key_a, key_b, decision, canonical_key, decided_by, decided_at
+                FROM entity_resolution_decisions
+                WHERE tenant_id = ?
+                """,
+                (tenant_id,),
+            ).fetchall()
             for r in rows:
                 decisions[str(r["pair_signature"])] = dict(r)
         except Exception:
             return {}
         return decisions
 
-    def load_existing_entities(self, tenant_id: str) -> List[Dict[str, Any]]:
-        """Load all existing entities for a tenant to initialize EntityResolver."""
-        with get_db_connection(self.db_path) as conn:
-            rows = conn.execute(
-                """
-                SELECT entity_id, tenant_id, canonical_name, normalized_key,
-                       entity_type, aliases_json, description, confidence, community_id
-                FROM entities
-                WHERE tenant_id = ?
-                """,
-                (tenant_id,),
-            ).fetchall()
+    def load_resolution_decisions(self, tenant_id: str) -> Dict[str, Dict[str, object]]:
+        """Load persisted entity resolution decisions (`merged` / `kept_distinct`) for a tenant."""
+        try:
+            with get_db_connection(self.db_path) as conn:
+                return self._load_resolution_decisions_from_conn(conn, tenant_id)
+        except Exception:
+            return {}
+
+    def _load_existing_entities_from_conn(
+        self, conn: sqlite3.Connection, tenant_id: str
+    ) -> List[Dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT entity_id, tenant_id, canonical_name, normalized_key,
+                   entity_type, aliases_json, description, confidence, community_id
+            FROM entities
+            WHERE tenant_id = ?
+            """,
+            (tenant_id,),
+        ).fetchall()
         results: List[Dict[str, Any]] = []
         for r in rows:
             results.append(
@@ -131,6 +147,11 @@ class KnowledgeGraphStore:
                 }
             )
         return results
+
+    def load_existing_entities(self, tenant_id: str) -> List[Dict[str, Any]]:
+        """Load all existing entities for a tenant to initialize EntityResolver."""
+        with get_db_connection(self.db_path) as conn:
+            return self._load_existing_entities_from_conn(conn, tenant_id)
 
     def _prune_orphaned_entities_and_matches(
         self, conn: sqlite3.Connection, tenant_id: str
@@ -172,21 +193,12 @@ class KnowledgeGraphStore:
         and uncertain entity matches inside an ACID transaction, then refresh communities.
         """
         now = utc_now_iso()
-        existing_entities = self.load_existing_entities(tenant_id)
-        resolution_decisions = self.load_resolution_decisions(tenant_id)
-        resolver = EntityResolver(
-            existing_entities=existing_entities,
-            tenant_id=tenant_id,
-            resolution_decisions=resolution_decisions,
-        )
-
         entity_Count_for_doc = 0
         relationship_count_for_doc = 0
         uncertain_count_for_doc = 0
 
-        with get_db_connection(self.db_path) as conn:
-            # Remove prior chunks/mentions/edges for idempotent re-indexing; pending uncertain
-            # matches are pruned below only if referenced entities become orphaned.
+        with get_db_connection(self.db_path, immediate=True) as conn:
+            # Remove prior chunks/mentions/edges and prune ghosts BEFORE loading EntityResolver
             conn.execute(
                 "DELETE FROM relationships WHERE tenant_id = ? AND doc_id = ?",
                 (tenant_id, doc_id),
@@ -198,6 +210,15 @@ class KnowledgeGraphStore:
             conn.execute(
                 "DELETE FROM chunks WHERE tenant_id = ? AND doc_id = ?",
                 (tenant_id, doc_id),
+            )
+            self._prune_orphaned_entities_and_matches(conn, tenant_id)
+
+            existing_entities = self._load_existing_entities_from_conn(conn, tenant_id)
+            resolution_decisions = self._load_resolution_decisions_from_conn(conn, tenant_id)
+            resolver = EntityResolver(
+                existing_entities=existing_entities,
+                tenant_id=tenant_id,
+                resolution_decisions=resolution_decisions,
             )
 
             # 1. Insert chunks
@@ -367,9 +388,9 @@ class KnowledgeGraphStore:
             # Clean up orphaned entities and pending matches whose entities no longer exist
             self._prune_orphaned_entities_and_matches(conn, tenant_id)
 
-        # Invalidate cache and recompute communities after graph update
+        # Invalidate cache and recompute communities including this document while still 'indexing'
         self._invalidate_graph_cache(tenant_id)
-        communities = self.recompute_communities(tenant_id)
+        communities = self.recompute_communities(tenant_id, include_doc_id=doc_id)
         return {
             "chunk_count": len(chunks),
             "entity_count": entity_Count_for_doc,
@@ -400,7 +421,7 @@ class KnowledgeGraphStore:
                 (tenant_id, doc_id),
             )
             conn.execute(
-                "DELETE FROM uncertain_matches WHERE tenant_id = ? AND doc_id = ?",
+                "DELETE FROM uncertain_matches WHERE tenant_id = ? AND doc_id = ? AND status = 'pending'",
                 (tenant_id, doc_id),
             )
             conn.execute(
@@ -419,7 +440,10 @@ class KnowledgeGraphStore:
         return True
 
     def build_networkx_graph(
-        self, tenant_id: str, doc_ids: Optional[List[str]] = None
+        self,
+        tenant_id: str,
+        doc_ids: Optional[List[str]] = None,
+        include_doc_id: Optional[str] = None,
     ) -> nx.MultiDiGraph:
         """Construct an in-memory NetworkX MultiDiGraph scoped to the caller's tenant and authorized doc_ids (with versioned caching)."""
         if doc_ids is not None and len(doc_ids) == 0:
@@ -428,10 +452,12 @@ class KnowledgeGraphStore:
         db_key = self._resolved_db_key()
         scope_key: Optional[Tuple[str, ...]] = tuple(sorted(set(doc_ids))) if doc_ids is not None else None
         cache_key = (db_key, tenant_id, scope_key)
-        write_ver = self._WRITE_VERSIONS.get((db_key, tenant_id), 0)
-        cached = self._GRAPH_CACHE.get(cache_key)
-        if cached is not None and cached[0] == write_ver:
-            return cached[1].copy()
+        with self._CACHE_LOCK:
+            write_ver = self._WRITE_VERSIONS.get((db_key, tenant_id), 0)
+            if include_doc_id is None:
+                cached = self._GRAPH_CACHE.get(cache_key)
+                if cached is not None and cached[0] == write_ver:
+                    return cached[1].copy()
 
         G = nx.MultiDiGraph()
 
@@ -446,12 +472,22 @@ class KnowledgeGraphStore:
                 (tenant_id,),
             ).fetchall()
 
-            doc_filter_sql = ""
+            status_sql = "d.status = 'completed'"
             rel_params: List[object] = [tenant_id]
+            m_params: List[object] = [tenant_id]
+            if include_doc_id is not None:
+                status_sql = "(d.status = 'completed' OR d.doc_id = ?)"
+                rel_params.append(include_doc_id)
+                m_params.append(include_doc_id)
+
+            doc_filter_sql = ""
+            m_filter_sql = ""
             if doc_ids is not None:
                 placeholders = ",".join("?" for _ in doc_ids)
                 doc_filter_sql = f" AND r.doc_id IN ({placeholders})"
                 rel_params.extend(doc_ids)
+                m_filter_sql = f" AND em.doc_id IN ({placeholders})"
+                m_params.extend(doc_ids)
 
             rel_rows = conn.execute(
                 f"""
@@ -461,26 +497,24 @@ class KnowledgeGraphStore:
                        d.filename
                 FROM relationships r
                 JOIN documents d ON d.tenant_id = r.tenant_id AND d.doc_id = r.doc_id
-                WHERE r.tenant_id = ?{doc_filter_sql}
+                WHERE r.tenant_id = ? AND {status_sql}{doc_filter_sql}
                 """,
                 rel_params,
             ).fetchall()
 
             mention_rows = conn.execute(
-                """
-                SELECT entity_id, doc_id, chunk_id, surface_form, evidence_quote
-                FROM entity_mentions
-                WHERE tenant_id = ?
+                f"""
+                SELECT em.entity_id, em.doc_id, em.chunk_id, em.surface_form, em.evidence_quote
+                FROM entity_mentions em
+                JOIN documents d ON d.tenant_id = em.tenant_id AND d.doc_id = em.doc_id
+                WHERE em.tenant_id = ? AND {status_sql}{m_filter_sql}
                 """,
-                (tenant_id,),
+                m_params,
             ).fetchall()
 
-        allowed_doc_set = set(doc_ids) if doc_ids is not None else None
         doc_map_by_ent: Dict[str, Set[str]] = {}
         mentions_by_ent: Dict[str, List[Dict[str, Any]]] = {}
         for m in mention_rows:
-            if allowed_doc_set is not None and m["doc_id"] not in allowed_doc_set:
-                continue
             eid = m["entity_id"]
             doc_map_by_ent.setdefault(eid, set()).add(m["doc_id"])
             mentions_by_ent.setdefault(eid, []).append(
@@ -494,7 +528,7 @@ class KnowledgeGraphStore:
 
         for r in ent_rows:
             eid = r["entity_id"]
-            if allowed_doc_set is not None and eid not in doc_map_by_ent:
+            if eid not in doc_map_by_ent:
                 continue
             G.add_node(
                 eid,
@@ -530,19 +564,25 @@ class KnowledgeGraphStore:
                     temporal_marker=rel["temporal_marker"],
                 )
 
-        if len(self._GRAPH_CACHE) >= self._MAX_CACHE_ENTRIES:
-            oldest_key = next(iter(self._GRAPH_CACHE))
-            self._GRAPH_CACHE.pop(oldest_key, None)
-        self._GRAPH_CACHE[cache_key] = (write_ver, G.copy())
+        if include_doc_id is None:
+            with self._CACHE_LOCK:
+                current_ver = self._WRITE_VERSIONS.get((db_key, tenant_id), 0)
+                if current_ver == write_ver:
+                    if len(self._GRAPH_CACHE) >= self._MAX_CACHE_ENTRIES:
+                        oldest_key = next(iter(self._GRAPH_CACHE))
+                        self._GRAPH_CACHE.pop(oldest_key, None)
+                    self._GRAPH_CACHE[cache_key] = (write_ver, G.copy())
 
         return G
 
-    def recompute_communities(self, tenant_id: str) -> List[CommunityView]:
+    def recompute_communities(
+        self, tenant_id: str, include_doc_id: Optional[str] = None
+    ) -> List[CommunityView]:
         """
         Detect thematic communities using NetworkX greedy modularity on the tenant's graph,
         synthesize evidence-backed summaries, and persist them in SQLite.
         """
-        G = self.build_networkx_graph(tenant_id)
+        G = self.build_networkx_graph(tenant_id, include_doc_id=include_doc_id)
         now = utc_now_iso()
         communities_out: List[CommunityView] = []
 
@@ -551,6 +591,7 @@ class KnowledgeGraphStore:
             conn.execute("UPDATE entities SET community_id = NULL WHERE tenant_id = ?", (tenant_id,))
 
             if G.number_of_nodes() == 0:
+                self._invalidate_graph_cache(tenant_id)
                 return []
 
             undirected = nx.Graph()
@@ -650,6 +691,7 @@ class KnowledgeGraphStore:
                     )
                 )
 
+        self._invalidate_graph_cache(tenant_id)
         return communities_out
 
     def get_communities(
@@ -826,21 +868,26 @@ class KnowledgeGraphStore:
             return [], set()
 
         q_lower = query.lower()
-        q_tokens = {t for t in q_lower.replace("?", " ").replace(",", " ").split() if len(t) >= 3}
+        q_tokens = {t for t in re.findall(r"[a-z0-9_.-]+", q_lower) if len(t) >= 3}
 
         seed_nodes: List[Tuple[str, float]] = []
         for nid, data in G.nodes(data=True):
             cname = str(data.get("canonical_name", ""))
             cname_lower = cname.lower()
-            aliases = [str(a).lower() for a in data.get("aliases", [])]
+            aliases = [str(a).lower().strip() for a in data.get("aliases", []) if str(a).strip()]
+
+            def _matches_phrase(phrase: str) -> bool:
+                if len(phrase) <= 4:
+                    return bool(re.search(rf"\b{re.escape(phrase)}\b", q_lower))
+                return phrase in q_lower
 
             score = 0.0
-            if cname_lower in q_lower:
+            if cname_lower and _matches_phrase(cname_lower):
                 score = 1.0
-            elif any(a in q_lower for a in aliases if len(a) >= 2):
+            elif any(_matches_phrase(a) for a in aliases if len(a) >= 2):
                 score = 0.95
             else:
-                node_tokens = {t for t in cname_lower.split() if len(t) >= 3}
+                node_tokens = {t for t in re.findall(r"[a-z0-9_.-]+", cname_lower) if len(t) >= 3}
                 overlap = len(q_tokens & node_tokens)
                 if overlap > 0:
                     score = 0.45 * overlap
@@ -864,7 +911,29 @@ class KnowledgeGraphStore:
         supporting_chunk_ids: Set[str] = set()
         seen_path_signatures: Set[str] = set()
 
-        def format_node_chain(node_chain: List[str]) -> Optional[GraphPathCitation]:
+        def _pick_best_directed_edge(a: str, b: str) -> Tuple[Optional[Dict[str, Any]], str]:
+            candidates: List[Tuple[bool, float, str, Dict[str, Any], str]] = []
+            if G.has_edge(a, b):
+                for _, ed in G[a][b].items():
+                    if not include_inferred and ed.get("is_inferred"):
+                        continue
+                    candidates.append(
+                        (not bool(ed.get("is_inferred")), float(ed.get("confidence", 0.8)), str(ed.get("edge_id", "")), ed, "->")
+                    )
+            if G.has_edge(b, a):
+                for _, ed in G[b][a].items():
+                    if not include_inferred and ed.get("is_inferred"):
+                        continue
+                    candidates.append(
+                        (not bool(ed.get("is_inferred")), float(ed.get("confidence", 0.8)), str(ed.get("edge_id", "")), ed, "<-")
+                    )
+            if not candidates:
+                return None, "->"
+            candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+            _, _, _, best_ed, best_dir = candidates[0]
+            return best_ed, best_dir
+
+        def format_node_chain(node_chain: List[str]) -> Optional[Tuple[GraphPathCitation, Set[str]]]:
             if len(node_chain) < 2:
                 return None
             edge_objs: List[Dict[str, Any]] = []
@@ -872,26 +941,11 @@ class KnowledgeGraphStore:
             has_inferred = False
             min_conf = 1.0
             doc_set: Set[str] = set()
+            chain_chunks: Set[str] = set()
 
             for i in range(len(node_chain) - 1):
                 a, b = node_chain[i], node_chain[i + 1]
-                # Check forward edges a -> b then reverse b -> a
-                chosen_edge: Optional[Dict[str, Any]] = None
-                direction = "->"
-                if G.has_edge(a, b):
-                    for _, ed in G[a][b].items():
-                        if not include_inferred and ed.get("is_inferred"):
-                            continue
-                        chosen_edge = ed
-                        direction = "->"
-                        break
-                if chosen_edge is None and G.has_edge(b, a):
-                    for _, ed in G[b][a].items():
-                        if not include_inferred and ed.get("is_inferred"):
-                            continue
-                        chosen_edge = ed
-                        direction = "<-"
-                        break
+                chosen_edge, direction = _pick_best_directed_edge(a, b)
                 if chosen_edge is None:
                     return None
 
@@ -899,7 +953,7 @@ class KnowledgeGraphStore:
                     has_inferred = True
                 min_conf = min(min_conf, float(chosen_edge.get("confidence", 0.8)))
                 doc_set.add(str(chosen_edge["doc_id"]))
-                supporting_chunk_ids.add(str(chosen_edge["chunk_id"]))
+                chain_chunks.add(str(chosen_edge["chunk_id"]))
 
                 rel_label = chosen_edge["relationship_type"]
                 if chosen_edge.get("is_inferred"):
@@ -935,55 +989,80 @@ class KnowledgeGraphStore:
             seen_path_signatures.add(path_str)
 
             pid_hash = hashlib.sha256(path_str.encode("utf-8")).hexdigest()[:10]
-            return GraphPathCitation(
-                path_id=f"pth-{pid_hash}",
-                nodes=[str(G.nodes[n]["canonical_name"]) for n in node_chain],
-                node_ids=list(node_chain),
-                edge_ids=[str(eo["edge_id"]) for eo in edge_objs],
-                edges=edge_objs,
-                path_text=path_str,
-                has_inferred_edge=has_inferred,
-                min_confidence=round(min_conf, 3),
-                source_doc_ids=sorted(doc_set),
+            return (
+                GraphPathCitation(
+                    path_id=f"pth-{pid_hash}",
+                    nodes=[str(G.nodes[n]["canonical_name"]) for n in node_chain],
+                    node_ids=list(node_chain),
+                    edge_ids=[str(eo["edge_id"]) for eo in edge_objs],
+                    edges=edge_objs,
+                    path_text=path_str,
+                    has_inferred_edge=has_inferred,
+                    min_confidence=round(min_conf, 3),
+                    source_doc_ids=sorted(doc_set),
+                ),
+                chain_chunks,
             )
 
-        # 1. Shortest paths between pairs of seed entities (up to max_hops + 1)
+        retained_chunks_by_path: Dict[str, Set[str]] = {}
+
+        # 1. Bounded shortest paths between pairs of seed entities (up to max_hops + 1)
+        hop_cap = max(1, min(4, int(max_hops)))
         for i in range(len(top_seeds)):
+            s_a = top_seeds[i]
+            if s_a not in U:
+                continue
+            lengths_from_a = nx.single_source_shortest_path_length(U, s_a, cutoff=hop_cap + 1)
             for j in range(i + 1, len(top_seeds)):
-                s_a, s_b = top_seeds[i], top_seeds[j]
-                if s_a in U and s_b in U and nx.has_path(U, s_a, s_b):
+                s_b = top_seeds[j]
+                if s_b in lengths_from_a:
                     try:
                         sp = nx.shortest_path(U, s_a, s_b)
-                        if len(sp) - 1 <= max_hops + 1:
-                            pc = format_node_chain(sp)
-                            if pc:
-                                paths_out.append(pc)
+                        formatted = format_node_chain(sp)
+                        if formatted:
+                            pc, c_chunks = formatted
+                            paths_out.append(pc)
+                            retained_chunks_by_path[pc.path_id] = c_chunks
                     except nx.NetworkXNoPath:
                         pass
 
-        # 2. Multi-hop ego traversal from each seed entity
+        # 2. Bounded multi-hop BFS ego traversal from each seed entity up to hop_cap
         for seed in top_seeds:
             for m in G.nodes[seed].get("mentions", []):
                 supporting_chunk_ids.add(str(m["chunk_id"]))
             if seed not in U:
                 continue
-            for nbr1 in U.neighbors(seed):
-                pc1 = format_node_chain([seed, nbr1])
-                if pc1:
-                    paths_out.append(pc1)
-                if max_hops >= 2:
-                    for nbr2 in U.neighbors(nbr1):
-                        if nbr2 != seed:
-                            pc2 = format_node_chain([seed, nbr1, nbr2])
-                            if pc2 and len(paths_out) < 18:
-                                paths_out.append(pc2)
+            queue: deque[List[str]] = deque([[seed]])
+            visited_at_depth = {seed}
+            while queue and len(paths_out) < 18:
+                chain = queue.popleft()
+                if len(chain) - 1 >= hop_cap:
+                    continue
+                curr = chain[-1]
+                for nbr in U.neighbors(curr):
+                    if nbr in chain:
+                        continue
+                    next_chain = chain + [nbr]
+                    formatted = format_node_chain(next_chain)
+                    if formatted:
+                        pc, c_chunks = formatted
+                        paths_out.append(pc)
+                        retained_chunks_by_path[pc.path_id] = c_chunks
+                        if len(paths_out) >= 18:
+                            break
+                    if nbr not in visited_at_depth and len(next_chain) - 1 < hop_cap:
+                        visited_at_depth.add(nbr)
+                        queue.append(next_chain)
 
         # Prioritize multi-hop paths and explicit high-confidence paths
         paths_out.sort(
             key=lambda p: (len(p.nodes) > 2, not p.has_inferred_edge, p.min_confidence),
             reverse=True,
         )
-        return paths_out[:12], supporting_chunk_ids
+        final_paths = paths_out[:12]
+        for fp in final_paths:
+            supporting_chunk_ids.update(retained_chunks_by_path.get(fp.path_id, set()))
+        return final_paths, supporting_chunk_ids
 
     def list_authorized_entities(
         self,
@@ -1068,7 +1147,10 @@ class KnowledgeGraphStore:
                 continue
             U.add_edge(u, v)
 
-        if not nx.has_path(U, source_entity_id, target_entity_id):
+        bounded_lengths = nx.single_source_shortest_path_length(
+            U, source_entity_id, cutoff=max_hops
+        )
+        if target_entity_id not in bounded_lengths:
             src_name = G.nodes[source_entity_id]["canonical_name"]
             tgt_name = G.nodes[target_entity_id]["canonical_name"]
             return {
@@ -1077,37 +1159,28 @@ class KnowledgeGraphStore:
                 "paths": [],
                 "path_nodes": [build_node_view(source_entity_id).model_dump(), build_node_view(target_entity_id).model_dump()],
                 "path_edges": [],
-                "message": f"No connected path found between '{src_name}' and '{tgt_name}' with current filters.",
+                "message": f"No path found between '{src_name}' and '{tgt_name}' within {max_hops} hop(s).",
             }
 
         raw_chains = list(itertools.islice(nx.all_shortest_paths(U, source_entity_id, target_entity_id), max_paths))
         shortest_hops = len(raw_chains[0]) - 1 if raw_chains else 0
-        if shortest_hops > max_hops:
-            return {
-                "found": False,
-                "hop_count": shortest_hops,
-                "paths": [],
-                "path_nodes": [build_node_view(source_entity_id).model_dump(), build_node_view(target_entity_id).model_dump()],
-                "path_edges": [],
-                "message": f"Shortest path requires {shortest_hops} hop(s), exceeding max_hops={max_hops}. Increase Max Hops to view it.",
-            }
 
         def choose_best_edge(a: str, b: str) -> Tuple[Optional[Dict[str, Any]], str]:
-            candidates: List[Tuple[bool, float, Dict[str, Any], str]] = []
+            candidates: List[Tuple[bool, float, str, Dict[str, Any], str]] = []
             if G.has_edge(a, b):
                 for _, ed in G[a][b].items():
                     if not include_inferred and ed.get("is_inferred"):
                         continue
-                    candidates.append((not bool(ed.get("is_inferred")), float(ed.get("confidence", 0.8)), ed, "->"))
+                    candidates.append((not bool(ed.get("is_inferred")), float(ed.get("confidence", 0.8)), str(ed.get("edge_id", "")), ed, "->"))
             if G.has_edge(b, a):
                 for _, ed in G[b][a].items():
                     if not include_inferred and ed.get("is_inferred"):
                         continue
-                    candidates.append((not bool(ed.get("is_inferred")), float(ed.get("confidence", 0.8)), ed, "<-"))
+                    candidates.append((not bool(ed.get("is_inferred")), float(ed.get("confidence", 0.8)), str(ed.get("edge_id", "")), ed, "<-"))
             if not candidates:
                 return None, "->"
-            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            _, _, best_ed, best_dir = candidates[0]
+            candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+            _, _, _, best_ed, best_dir = candidates[0]
             return best_ed, best_dir
 
         paths_out: List[GraphPathCitation] = []
@@ -1234,10 +1307,13 @@ class KnowledgeGraphStore:
         Atomically resolve a flagged uncertain entity match via either `merge` or `keep_distinct`.
         Persists permanent entity resolution decisions and enforces document-level ACL scope.
         """
+        if action not in ("merge", "keep_distinct"):
+            raise ValueError(f"Unsupported resolution action '{action}'. Must be 'merge' or 'keep_distinct'.")
+
         now = utc_now_iso()
         auth_set = set(authorized_doc_ids) if authorized_doc_ids is not None else None
 
-        with get_db_connection(self.db_path) as conn:
+        with get_db_connection(self.db_path, immediate=True) as conn:
             match_row = conn.execute(
                 """
                 SELECT match_id, tenant_id, entity_a_id, entity_a_name,
@@ -1374,6 +1450,14 @@ class KnowledgeGraphStore:
             ).fetchall()
             for dm in drop_mentions:
                 new_mid = compute_mention_id(tenant_id, keep_id, str(dm["chunk_id"]), int(dm["char_start"]))
+                existing_m = conn.execute(
+                    "SELECT mention_id, surface_form FROM entity_mentions WHERE tenant_id = ? AND mention_id = ?",
+                    (tenant_id, new_mid),
+                ).fetchone()
+                if existing_m and str(existing_m["surface_form"]).lower() != str(dm["surface_form"]).lower():
+                    # Avoid silently dropping LLM mentions when char_start=0 collides on distinct surface forms
+                    raw_alt = f"{tenant_id}::{keep_id}::{dm['chunk_id']}::{dm['char_start']}::{dm['surface_form']}"
+                    new_mid = f"mnt-{hashlib.sha256(raw_alt.encode('utf-8')).hexdigest()[:14]}"
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO entity_mentions (
@@ -1399,7 +1483,7 @@ class KnowledgeGraphStore:
                 (tenant_id, drop_id),
             )
 
-            # 3. Remap relationships cleanly (drop self-loops & deduplicate deterministic edge_ids)
+            # 3. Remap relationships cleanly (prefer explicit & higher-confidence edges on collision)
             drop_edges = conn.execute(
                 """
                 SELECT edge_id, source_id, target_id, relationship_type, is_inferred,
@@ -1420,11 +1504,20 @@ class KnowledgeGraphStore:
                 )
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO relationships (
+                    INSERT INTO relationships (
                         edge_id, tenant_id, source_id, target_id, relationship_type,
                         is_inferred, confidence, doc_id, chunk_id, evidence_quote,
                         char_start, char_end, temporal_marker, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, edge_id) DO UPDATE SET
+                        is_inferred = MIN(relationships.is_inferred, excluded.is_inferred),
+                        confidence = MAX(relationships.confidence, excluded.confidence),
+                        evidence_quote = CASE
+                            WHEN excluded.is_inferred < relationships.is_inferred
+                                 OR (excluded.is_inferred = relationships.is_inferred AND excluded.confidence > relationships.confidence)
+                            THEN excluded.evidence_quote
+                            ELSE relationships.evidence_quote
+                        END
                     """,
                     (
                         new_eid,
@@ -1448,33 +1541,59 @@ class KnowledgeGraphStore:
                 (tenant_id, drop_id, drop_id),
             )
 
-            # 4. Update other pending uncertain_matches referencing drop_id
+            # 4. Update or deduplicate other pending uncertain_matches referencing drop_id
             keep_name = str(keep_row["canonical_name"])
-            conn.execute(
+            existing_pairs: Set[Tuple[str, str]] = set()
+            pair_rows = conn.execute(
+                "SELECT entity_a_id, entity_b_id FROM uncertain_matches WHERE tenant_id = ? AND match_id != ?",
+                (tenant_id, match_id),
+            ).fetchall()
+            for pr in pair_rows:
+                pair_pair = tuple(sorted((str(pr["entity_a_id"]), str(pr["entity_b_id"]))))
+                existing_pairs.add((pair_pair[0], pair_pair[1]))
+
+            other_pending = conn.execute(
                 """
-                UPDATE uncertain_matches
-                SET entity_a_id = ?, entity_a_name = ?
-                WHERE tenant_id = ? AND match_id != ? AND status = 'pending' AND entity_a_id = ?
+                SELECT match_id, entity_a_id, entity_a_name, entity_b_id, entity_b_name
+                FROM uncertain_matches
+                WHERE tenant_id = ? AND match_id != ? AND status = 'pending'
+                  AND (entity_a_id = ? OR entity_b_id = ?)
                 """,
-                (keep_id, keep_name, tenant_id, match_id, drop_id),
-            )
-            conn.execute(
-                """
-                UPDATE uncertain_matches
-                SET entity_b_id = ?, entity_b_name = ?
-                WHERE tenant_id = ? AND match_id != ? AND status = 'pending' AND entity_b_id = ?
-                """,
-                (keep_id, keep_name, tenant_id, match_id, drop_id),
-            )
-            conn.execute(
-                """
-                UPDATE uncertain_matches
-                SET status = 'merged', resolved_by = ?, resolved_at = ?,
-                    resolution_note = 'Auto-closed after entity merge'
-                WHERE tenant_id = ? AND match_id != ? AND status = 'pending' AND entity_a_id = entity_b_id
-                """,
-                (actor_user_id, now, tenant_id, match_id),
-            )
+                (tenant_id, match_id, drop_id, drop_id),
+            ).fetchall()
+            for op in other_pending:
+                new_a = keep_id if op["entity_a_id"] == drop_id else op["entity_a_id"]
+                new_b = keep_id if op["entity_b_id"] == drop_id else op["entity_b_id"]
+                new_a_name = keep_name if op["entity_a_id"] == drop_id else op["entity_a_name"]
+                new_b_name = keep_name if op["entity_b_id"] == drop_id else op["entity_b_name"]
+                if new_a == new_b:
+                    conn.execute(
+                        """
+                        UPDATE uncertain_matches
+                        SET entity_a_id = ?, entity_a_name = ?, entity_b_id = ?, entity_b_name = ?,
+                            status = 'merged', resolved_by = ?, resolved_at = ?,
+                            resolution_note = 'Auto-closed after entity merge'
+                        WHERE tenant_id = ? AND match_id = ?
+                        """,
+                        (new_a, new_a_name, new_b, new_b_name, actor_user_id, now, tenant_id, op["match_id"]),
+                    )
+                    continue
+                remapped_pair = tuple(sorted((str(new_a), str(new_b))))
+                if (remapped_pair[0], remapped_pair[1]) in existing_pairs:
+                    conn.execute(
+                        "DELETE FROM uncertain_matches WHERE tenant_id = ? AND match_id = ?",
+                        (tenant_id, op["match_id"]),
+                    )
+                else:
+                    existing_pairs.add((remapped_pair[0], remapped_pair[1]))
+                    conn.execute(
+                        """
+                        UPDATE uncertain_matches
+                        SET entity_a_id = ?, entity_a_name = ?, entity_b_id = ?, entity_b_name = ?
+                        WHERE tenant_id = ? AND match_id = ?
+                        """,
+                        (new_a, new_a_name, new_b, new_b_name, tenant_id, op["match_id"]),
+                    )
 
             # 5. Delete merged entity
             conn.execute(

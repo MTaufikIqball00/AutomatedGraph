@@ -71,7 +71,6 @@ const state = {
   authMode: "session",
   apiKey: "",
   csrfToken: sessionStorage.getItem("graphrag_csrf_token") || "",
-  sessionToken: sessionStorage.getItem("graphrag_session_token") || "",
   principal: null,
   activeTab: "overview",
   intendedDestination: null,
@@ -86,6 +85,8 @@ const state = {
   pendingDeleteDoc: null,
   pendingMergeMatch: null,
   editingDocAclOriginalUsersRaw: "",
+  lastQueryResult: null,
+  uploadPollAbortController: null,
   theme: localStorage.getItem("graphrag_theme") || "dark",
 };
 
@@ -99,6 +100,10 @@ function applyTheme(theme) {
   if (label) {
     label.textContent = state.theme === "dark" ? "Light Mode" : "Dark Mode";
   }
+  const mobileBtn = document.getElementById("btn-mobile-theme");
+  if (mobileBtn) {
+    mobileBtn.textContent = state.theme === "dark" ? "Light" : "Dark";
+  }
 }
 
 function getHeaders(isJson = true) {
@@ -107,14 +112,78 @@ function getHeaders(isJson = true) {
     if (state.csrfToken) {
       headers["X-CSRF-Token"] = state.csrfToken;
     }
-    if (state.sessionToken) {
-      headers["Authorization"] = `Bearer ${state.sessionToken}`;
-    }
   } else if (state.apiKey) {
     headers["X-API-Key"] = state.apiKey;
   }
   if (isJson) headers["Content-Type"] = "application/json";
   return headers;
+}
+
+function debounce(fn, waitMs = 250) {
+  let timer = null;
+  return (...args) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), waitMs);
+  };
+}
+
+function resetWorkspaceState() {
+  if (state.uploadPollAbortController) {
+    state.uploadPollAbortController.abort();
+    state.uploadPollAbortController = null;
+  }
+  state.principal = null;
+  state.documentsCache = [];
+  state.usersCache = [];
+  state.usersPage = 1;
+  state.usersTotalPages = 1;
+  state.pendingUserAction = null;
+  state.graphData = { nodes: [], edges: [] };
+  state.graphEntitiesCache = [];
+  state.uncertainMatchesCache = [];
+  state.pendingDeleteDoc = null;
+  state.pendingMergeMatch = null;
+  state.lastQueryResult = null;
+
+  const badge = document.getElementById("principal-badge");
+  if (badge) badge.textContent = "Authentication Required";
+
+  const evalContainer = document.getElementById("eval-results-container");
+  if (evalContainer) {
+    evalContainer.dataset.loaded = "false";
+    evalContainer.innerHTML = "";
+  }
+  const qRes = document.getElementById("query-result-container");
+  if (qRes) qRes.classList.add("hidden");
+  const qAns = document.getElementById("query-answer-box");
+  if (qAns) qAns.innerHTML = "";
+  const qCit = document.getElementById("query-citations-list");
+  if (qCit) qCit.innerHTML = "";
+  const qPaths = document.getElementById("query-paths-list");
+  if (qPaths) qPaths.innerHTML = "";
+  const qIn = document.getElementById("query-input");
+  if (qIn) qIn.value = "";
+
+  ["documents-table-container", "uncertain-matches-container", "users-table-container", "audit-logs-container", "jobs-table-container", "logs-table-container"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = "";
+  });
+  const cfgPre = document.getElementById("sanitized-config-json");
+  if (cfgPre) cfgPre.textContent = "{}";
+  const pathBox = document.getElementById("path-result-box");
+  if (pathBox) {
+    pathBox.classList.add("hidden");
+    pathBox.innerHTML = "";
+  }
+  const insp = document.getElementById("graph-inspector-content");
+  if (insp) insp.innerHTML = "";
+  if (graphRenderer) {
+    graphRenderer.clearHighlightedPath();
+    graphRenderer.render([], []);
+  }
+  ["doc-acl-modal", "user-form-modal", "user-confirm-modal", "uncertain-merge-modal", "change-password-modal", "chunks-modal", "confirm-modal"].forEach((id) => {
+    document.getElementById(id)?.classList.add("hidden");
+  });
 }
 
 function showBanner(message, type = "info") {
@@ -180,20 +249,31 @@ async function apiFetch(url, options = {}) {
       ...(options.headers || {}),
     },
   });
+  const rawBody = await resp.text();
+  let parsed = null;
+  try {
+    parsed = rawBody ? JSON.parse(rawBody) : null;
+  } catch (_) {
+    parsed = null;
+  }
+
   if (!resp.ok) {
-    let errText = `HTTP ${resp.status}`;
-    try {
-      const data = await resp.json();
-      errText = data.detail || JSON.stringify(data);
-    } catch (_) {}
+    const errText =
+      (parsed && (parsed.detail || parsed.message)) ||
+      (rawBody && rawBody.trim().slice(0, 180)) ||
+      `HTTP ${resp.status}`;
 
     if (resp.status === 401 && !url.includes("/api/auth/login")) {
-      const hasStoredCredentials = Boolean(state.sessionToken || state.apiKey);
-      openLoginModal(state.activeTab, hasStoredCredentials ? errText : "");
+      const hadCredentials = Boolean(state.principal || state.csrfToken || state.apiKey);
+      resetWorkspaceState();
+      openLoginModal(state.activeTab, hadCredentials ? errText : "");
     }
     throw new Error(errText);
   }
-  return resp.json();
+  if (parsed === null && rawBody.trim()) {
+    throw new Error("Server returned an unexpected non-JSON response.");
+  }
+  return parsed ?? {};
 }
 
 /**
@@ -376,7 +456,7 @@ async function loadOverview() {
       : renderEmptyState({
           title: "No Entities Extracted Yet",
           description: "Load the 3-document synthetic demo corpus or upload a document to populate the knowledge graph.",
-          actionLabel: state.principal.role !== "viewer" ? "Load Demo Corpus" : "",
+          actionLabel: state.principal?.role !== "viewer" ? "Load Demo Corpus" : "",
           actionId: "load-demo",
         });
 
@@ -447,7 +527,7 @@ function renderFilteredDocuments() {
   const container = document.getElementById("documents-table-container");
   const q = (document.getElementById("doc-search-input")?.value || "").trim().toLowerCase();
   const statusFilter = document.getElementById("doc-status-filter")?.value || "all";
-  const canWrite = state.principal.role === "admin" || state.principal.role === "analyst";
+  const canWrite = state.principal?.role === "admin" || state.principal?.role === "analyst";
 
   if (!state.documentsCache.length) {
     container.innerHTML = renderEmptyState({
@@ -507,8 +587,8 @@ function renderFilteredDocuments() {
                   : `<span class="badge-success" title="Roles: ${escapeHtml(roles)}">TENANT (${escapeHtml(roles)})</span>`;
 
               const canEditAcl =
-                state.principal.role === "admin" ||
-                (state.principal.role === "analyst" && d.owner_user_id === state.principal.user_id);
+                state.principal?.role === "admin" ||
+                (state.principal?.role === "analyst" && d.owner_user_id === state.principal?.user_id);
 
               return `
             <tr>
@@ -704,7 +784,13 @@ async function loadGraphExplorer() {
       `Showing ${subgraph.returned_nodes} of ${subgraph.total_graph_nodes} nodes • ${subgraph.returned_edges} of ${subgraph.total_graph_edges} edges`;
 
     if (graphRenderer) {
+      graphRenderer.clearHighlightedPath();
       graphRenderer.render(subgraph.nodes, subgraph.edges);
+    }
+    const pathBox = document.getElementById("path-result-box");
+    if (pathBox) {
+      pathBox.classList.add("hidden");
+      pathBox.innerHTML = "";
     }
 
     renderUncertainMatchesTable(uncertain);
@@ -1000,7 +1086,11 @@ async function confirmUncertainMerge() {
   }
 }
 
-async function executeKeepDistinctMatch(matchId) {
+async function executeKeepDistinctMatch(matchId, btnEl = null) {
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Saving...";
+  }
   try {
     await apiFetch(`/api/graph/uncertain-matches/${encodeURIComponent(matchId)}/resolve`, {
       method: "POST",
@@ -1013,6 +1103,10 @@ async function executeKeepDistinctMatch(matchId) {
     await loadGraphExplorer();
   } catch (err) {
     showBanner(`Action failed: ${err.message}`, "error");
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Keep Distinct";
+    }
   }
 }
 
@@ -1336,7 +1430,7 @@ async function runEvaluationSuite() {
   } catch (err) {
     container.innerHTML = renderErrorState(err.message);
   } finally {
-    btn.disabled = state.principal.role === "viewer";
+    btn.disabled = state.principal?.role === "viewer";
     btn.textContent = "Run Live Benchmark Suite";
   }
 }
@@ -1437,6 +1531,7 @@ async function loadJobsAndLogs() {
         });
   } catch (err) {
     jobsContainer.innerHTML = renderErrorState(err.message, "jobs");
+    logsContainer.innerHTML = renderErrorState(err.message, "jobs");
   }
 }
 
@@ -1534,7 +1629,7 @@ async function loadUsersList() {
           <tbody>
             ${state.usersCache
               .map((u) => {
-                const isSelf = u.user_id === state.principal.user_id;
+                const isSelf = u.user_id === state.principal?.user_id;
                 const roleBadge =
                   u.role === "admin"
                     ? `<span class="badge-brand font-mono">ADMIN</span>`
@@ -1597,7 +1692,7 @@ async function loadUsersList() {
     if (pagEl) {
       pagEl.innerHTML = `
         <span>Showing ${state.usersCache.length} of ${res.total} user account(s) in <code>${escapeHtml(
-        state.principal.tenant_id
+        state.principal?.tenant_id || ""
       )}</code></span>
         <div class="inline-flex items-center gap-2">
           <button type="button" id="btn-users-prev" class="btn-outline btn-xs" ${
@@ -1889,7 +1984,7 @@ async function triggerDemoCorpusLoad() {
   } catch (err) {
     showBanner(`Cannot load demo corpus: ${err.message}`, "error");
   } finally {
-    btn.disabled = state.principal.role === "viewer";
+    btn.disabled = state.principal?.role === "viewer";
     btn.textContent = origText;
   }
 }
@@ -1991,7 +2086,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const mAction = uncActionBtn.dataset.uncertainAction;
       const matchId = uncActionBtn.dataset.matchId;
       if (mAction === "open-merge") openUncertainMergeModal(matchId);
-      if (mAction === "keep-distinct") executeKeepDistinctMatch(matchId);
+      if (mAction === "keep-distinct") executeKeepDistinctMatch(matchId, uncActionBtn);
     }
 
     const quickLoginBtn = e.target.closest("[data-quick-login]");
@@ -2020,9 +2115,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (citationChip) {
       const ref = citationChip.dataset.citationRef;
       if (ref) {
+        const refId = ref.split(":")[0].trim();
         const targetEl = Array.from(
           document.querySelectorAll("#query-citations-list strong, #query-paths-list code")
-        ).find((el) => el.textContent.includes(ref));
+        ).find((el) => el.textContent.includes(refId));
         if (targetEl) {
           const card = targetEl.closest(".surface-subcard");
           if (card) {
@@ -2038,8 +2134,17 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (copyBtn) {
       const box = document.getElementById("query-answer-box");
       if (box) {
-        navigator.clipboard.writeText(box.innerText || box.textContent);
-        showBanner("Grounded answer copied to clipboard.", "success");
+        const clone = box.cloneNode(true);
+        clone.querySelector("#btn-copy-answer")?.remove();
+        const textToCopy = (clone.innerText || clone.textContent || "").trim();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard
+            .writeText(textToCopy)
+            .then(() => showBanner("Grounded answer copied to clipboard.", "success"))
+            .catch(() => showBanner("Clipboard permission denied by browser.", "error"));
+        } else {
+          showBanner("Clipboard API unavailable in this browser context.", "error");
+        }
       }
     }
 
@@ -2116,10 +2221,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       state.authMode = "session";
       state.csrfToken = data.csrf_token || "";
-      state.sessionToken = data.session_token || "";
       sessionStorage.setItem("graphrag_auth_mode", "session");
       sessionStorage.setItem("graphrag_csrf_token", state.csrfToken);
-      sessionStorage.setItem("graphrag_session_token", state.sessionToken);
+      sessionStorage.removeItem("graphrag_session_token");
 
       document.getElementById("login-password").value = "";
       closeLoginModal();
@@ -2145,13 +2249,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       await apiFetch("/api/auth/logout", { method: "POST" });
     } catch (_) {}
-    state.principal = null;
     state.csrfToken = "";
-    state.sessionToken = "";
     sessionStorage.removeItem("graphrag_csrf_token");
     sessionStorage.removeItem("graphrag_session_token");
     sessionStorage.removeItem("graphrag_auth_mode");
-    await refreshIdentity();
+    resetWorkspaceState();
     openLoginModal("overview", "You have signed out. Sign in below to continue.");
   });
 
@@ -2180,14 +2282,11 @@ document.addEventListener("DOMContentLoaded", async () => {
           new_password: document.getElementById("cp-new-password").value,
         }),
       });
-      if (res.session_token) {
-        state.sessionToken = res.session_token;
-        sessionStorage.setItem("graphrag_session_token", state.sessionToken);
-      }
       if (res.csrf_token) {
         state.csrfToken = res.csrf_token;
         sessionStorage.setItem("graphrag_csrf_token", state.csrfToken);
       }
+      sessionStorage.removeItem("graphrag_session_token");
       document.getElementById("change-password-modal").classList.add("hidden");
       showBanner("Password updated successfully. Previous sessions have been revoked.", "success");
     } catch (err) {
@@ -2242,10 +2341,17 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (progressPct) progressPct.textContent = "5%";
         if (progressBar) progressBar.style.width = "5%";
 
+        if (state.uploadPollAbortController) state.uploadPollAbortController.abort();
+        const pollCtrl = new AbortController();
+        state.uploadPollAbortController = pollCtrl;
         let terminalJob = null;
         for (let attempt = 0; attempt < 120; attempt += 1) {
+          if (pollCtrl.signal.aborted) break;
           await new Promise((resolve) => setTimeout(resolve, 1000));
-          const job = await apiFetch(`/api/jobs/${encodeURIComponent(res.job_id)}`);
+          if (pollCtrl.signal.aborted) break;
+          const job = await apiFetch(`/api/jobs/${encodeURIComponent(res.job_id)}`, {
+            signal: pollCtrl.signal,
+          });
           const pct = Math.min(100, Math.max(0, Number(job.progress_pct) || 0));
           if (progressLabel) progressLabel.textContent = `Indexing '${res.filename}': ${job.stage}`;
           if (progressPct) progressPct.textContent = `${pct}%`;
@@ -2255,6 +2361,12 @@ document.addEventListener("DOMContentLoaded", async () => {
             terminalJob = job;
             break;
           }
+        }
+        if (state.uploadPollAbortController === pollCtrl) {
+          state.uploadPollAbortController = null;
+        }
+        if (pollCtrl.signal.aborted) {
+          return;
         }
         if (terminalJob && terminalJob.status === "completed") {
           const det = terminalJob.details || {};
@@ -2281,7 +2393,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     } catch (err) {
       showBanner(`Upload failed: ${err.message}`, "error");
     } finally {
-      btn.disabled = state.principal.role === "viewer";
+      btn.disabled = state.principal?.role === "viewer";
       btn.textContent = "Upload & Index Document";
       if (progressBox) {
         setTimeout(() => progressBox.classList.add("hidden"), 2500);
@@ -2302,8 +2414,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     const docId = document.getElementById("doc-acl-doc-id").value;
     const visibility = document.getElementById("doc-acl-visibility").value;
     const allowedRoles = ["admin"];
-    if (document.getElementById("doc-acl-role-analyst").checked) allowedRoles.push("analyst");
-    if (document.getElementById("doc-acl-role-viewer").checked) allowedRoles.push("viewer");
+    if (visibility !== "private") {
+      if (document.getElementById("doc-acl-role-analyst").checked) allowedRoles.push("analyst");
+      if (document.getElementById("doc-acl-role-viewer").checked) allowedRoles.push("viewer");
+    }
 
     const payload = {
       visibility,
@@ -2351,7 +2465,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     const editUserId = document.getElementById("user-form-id").value;
     const restrictDocs = document.getElementById("user-form-restrict-docs").checked;
-    let allowedDocIds = null;
+    let allowedDocIds = ["*"];
     if (restrictDocs) {
       allowedDocIds = Array.from(document.querySelectorAll(".user-doc-checkbox:checked")).map(
         (cb) => cb.value
@@ -2398,10 +2512,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   document.getElementById("btn-execute-user-confirm")?.addEventListener("click", executeUserConfirmAction);
 
-  document.getElementById("user-search-input")?.addEventListener("input", () => {
+  const debouncedUsersSearch = debounce(() => {
     state.usersPage = 1;
     loadUsersList();
-  });
+  }, 250);
+  document.getElementById("user-search-input")?.addEventListener("input", debouncedUsersSearch);
   document.getElementById("user-role-filter")?.addEventListener("change", () => {
     state.usersPage = 1;
     loadUsersList();
@@ -2410,7 +2525,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     state.usersPage = 1;
     loadUsersList();
   });
-  document.getElementById("audit-search-input")?.addEventListener("input", loadAuditLogs);
+  document.getElementById("audit-search-input")?.addEventListener("input", debounce(loadAuditLogs, 250));
   document.getElementById("audit-status-filter")?.addEventListener("change", loadAuditLogs);
 
   // Document filter controls
@@ -2493,21 +2608,32 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Configuration update form
   document.getElementById("config-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const topK = parseInt(document.getElementById("cfg-top-k").value, 10);
+    const maxHops = parseInt(document.getElementById("cfg-max-hops").value, 10);
+    const chunkSize = parseInt(document.getElementById("cfg-chunk-size").value, 10);
+    if (!Number.isFinite(topK) || !Number.isFinite(maxHops) || !Number.isFinite(chunkSize)) {
+      showBanner("Please enter valid numeric values for Top-K, Max Hops, and Chunk Size.", "error");
+      return;
+    }
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
       await apiFetch("/api/config", {
         method: "PUT",
         body: JSON.stringify({
           llm_provider: document.getElementById("cfg-llm-provider").value,
           embedding_provider: document.getElementById("cfg-emb-provider").value,
-          default_top_k_chunks: parseInt(document.getElementById("cfg-top-k").value, 10),
-          default_max_graph_hops: parseInt(document.getElementById("cfg-max-hops").value, 10),
-          chunk_size_chars: parseInt(document.getElementById("cfg-chunk-size").value, 10),
+          default_top_k_chunks: topK,
+          default_max_graph_hops: maxHops,
+          chunk_size_chars: chunkSize,
         }),
       });
       showBanner("Runtime configuration updated.", "success");
       loadConfig();
     } catch (err) {
       showBanner(`Configuration update denied: ${err.message}`, "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -2517,7 +2643,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const initialHash = window.location.hash.replace("#", "");
     switchTab(ROUTE_META[initialHash] ? initialHash : "overview", false);
   } else {
-    const hadToken = Boolean(sessionStorage.getItem("graphrag_session_token"));
-    openLoginModal("overview", hadToken ? "Session expired. Please sign in again." : "");
+    const hadSession = Boolean(state.csrfToken);
+    openLoginModal("overview", hadSession ? "Session expired. Please sign in again." : "");
   }
 });

@@ -22,9 +22,9 @@ from backend.schemas import (
 # High-precision bilingual (English + Indonesian) domain patterns for deterministic local extraction
 KNOWN_ENTITY_PATTERNS: List[Tuple[re.Pattern[str], EntityType]] = [
     # Dates & Quarters (EN + ID)
-    (re.compile(r"\b(Q[1-4]\s+202\d|Kuartal\s+[1-4]\s+202\d|202\d-\d{2}-\d{2}|(?:January|February|March|April|May|June|July|August|September|October|November|December|Januari|Februari|Maret|Mei|Juni|Juli|Agustus|Oktober|Desember)\s+\d{1,2},?\s+202\d|\d{1,2}\s+(?:Januari|Februari|Maret|April|Mei|Juni|Juli|Agustus|Oktober|November|Desember)\s+202\d)\b"), EntityType.DATE),
+    (re.compile(r"\b(Q[1-4]\s+(?:19|20)\d{2}|Kuartal\s+[1-4]\s+(?:19|20)\d{2}|(?:19|20)\d{2}-\d{2}-\d{2}|(?:January|February|March|April|May|June|July|August|September|October|November|December|Januari|Februari|Maret|Mei|Juni|Juli|Agustus|Oktober|Desember)\s+\d{1,2},?\s+(?:19|20)\d{2}|\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December|Januari|Februari|Maret|April|Mei|Juni|Juli|Agustus|Oktober|November|Desember)\s+(?:19|20)\d{2})\b"), EntityType.DATE),
     # Metrics & SLAs (EN + ID)
-    (re.compile(r"\b(\d+(?:[.,]\d+)?%\s+(?:uptime|SLA|availability|packet loss|error rate|latency|revenue|reduction|increase|ketersediaan|error|penurunan|kenaikan)|\$?\d+(?:\.\d+)?\s*(?:million|billion|M|B)\s*(?:USD|penalty|fine|revenue|cost|loss)?|Rp\s*\d+(?:[.,]\d+)?\s*(?:juta|miliar|triliun)\s*(?:rupiah|denda|penalti|kerugian|pendapatan|biaya)?|(?:MTTR|RTO)\s+(?:of|sebesar)?\s*\d+\s*(?:minutes|hours|menit|jam))\b", re.IGNORECASE), EntityType.METRIC),
+    (re.compile(r"(\b\d+(?:[.,]\d+)?%\s+(?:uptime|SLA|availability|packet loss|error rate|latency|revenue|reduction|increase|ketersediaan|error|penurunan|kenaikan)\b|(?:(?<!\w)\$\s*\d+|\b\d+)(?:\.\d+)?\s*(?:million|billion|M|B)(?:\s+(?:USD|penalty|fine|revenue|cost|loss))?\b|\bRp\s*\d+(?:[.,]\d+)?\s*(?:juta|miliar|triliun)(?:\s+(?:rupiah|denda|penalti|kerugian|pendapatan|biaya))?\b|\b(?:MTTR|RTO)\s+(?:of|sebesar)?\s*\d+\s*(?:minutes|hours|menit|jam)\b)", re.IGNORECASE), EntityType.METRIC),
     # Policies, Standards & Regulations (EN + ID)
     (re.compile(r"\b(ISO/IEC\s+\d+|SOC\s*2\s+Type\s+II|DORA\s+Article\s+\d+|DORA\s+Regulation|GDPR\s+Article\s+\d+|NIST\s+SP\s+800-\d+|PCI-DSS\s+v\d+(?:\.\d+)?|Zero-Trust\s+Mandate\s+[A-Z0-9-]+|Policy\s+[A-Z]{2,5}-\d+|(?:UU|PP|POJK|Permen|Peraturan|Kebijakan)\s+(?:No\.?\s*)?[A-Z0-9./-]+(?:\s+Tahun\s+20\d{2})?|Pasal\s+\d+[A-Za-z]?)\b"), EntityType.POLICY),
     # Incidents & Events (EN + ID)
@@ -53,7 +53,7 @@ STOP_ENTITY_NAMES = {
 RELATIONSHIP_CUES: List[Tuple[re.Pattern[str], RelationshipType]] = [
     (re.compile(r"\b(depends\s+on|relies\s+on|requires|backed\s+by|hosted\s+on|runs\s+on|bergantung\s+pada|membutuhkan|didukung\s+oleh|berjalan\s+di)\b", re.IGNORECASE), RelationshipType.DEPENDS_ON),
     (re.compile(r"\b(caused\s+by|triggered\s+by|resulted\s+from|stemmed\s+from|induced\s+by|due\s+to|disebabkan\s+oleh|dipicu\s+oleh|diakibatkan\s+oleh|berasal\s+dari)\b", re.IGNORECASE), RelationshipType.CAUSED_BY),
-    (re.compile(r"\b(operates|manages|maintains|administers|controls|hosts|mengoperasikan|mengelola|memelihara|mengendalikan|dioperasikan\s+oleh)\b", re.IGNORECASE), RelationshipType.OPERATES),
+    (re.compile(r"\b(operates|manages|maintains|administers|controls|hosts|mengoperasikan|mengelola|memelihara|mengendalikan|operated\s+by|dioperasikan\s+oleh|dikelola\s+oleh)\b", re.IGNORECASE), RelationshipType.OPERATES),
     (re.compile(r"\b(acquired|purchased|bought|merged\s+with|absorbed|mengakuisisi|diakuisisi\s+oleh|membeli|bergabung\s+dengan)\b", re.IGNORECASE), RelationshipType.ACQUIRED),
     (re.compile(r"\b(partnered\s+with|collaborated\s+with|contracted\s+with|integrated\s+with|supplied\s+by|bermitra\s+dengan|bekerja\s+sama\s+dengan|terintegrasi\s+dengan)\b", re.IGNORECASE), RelationshipType.PARTNERED_WITH),
     (re.compile(r"\b(regulated\s+by|governed\s+by|audited\s+under|subject\s+to|mandated\s+by|compliant\s+with|violated|diatur\s+oleh|tunduk\s+pada|diaudit\s+berdasarkan|sesuai\s+dengan|melanggar)\b", re.IGNORECASE), RelationshipType.REGULATED_BY),
@@ -65,8 +65,18 @@ RELATIONSHIP_CUES: List[Tuple[re.Pattern[str], RelationshipType]] = [
 ]
 
 TEMPORAL_CUE_RE = re.compile(
-    r"\b(Q[1-4]\s+202\d|Kuartal\s+[1-4]\s+202\d|202\d-\d{2}-\d{2}|(?:Jan|Feb|Mar|Apr|May|Mei|Jun|Jul|Aug|Agu|Sep|Oct|Okt|Nov|Dec|Des)[a-z]*\s+\d{1,2},?\s+202\d|in\s+202\d|pada\s+202\d)\b",
+    r"\b(Q[1-4]\s+(?:19|20)\d{2}|Kuartal\s+[1-4]\s+(?:19|20)\d{2}|(?:19|20)\d{2}-\d{2}-\d{2}|(?:Jan|Feb|Mar|Apr|May|Mei|Jun|Jul|Aug|Agu|Sep|Oct|Okt|Nov|Dec|Des)[a-z]*\s+\d{1,2},?\s+(?:19|20)\d{2}|\d{1,2}\s+(?:Januari|Februari|Maret|April|Mei|Juni|Juli|Agustus|Oktober|November|Desember|January|February|March|April|May|June|July|August|September|October|November|December)\s+(?:19|20)\d{2}|(?:in|pada)\s+(?:19|20)\d{2})\b",
     re.IGNORECASE,
+)
+
+# Passive voice active-verb phrases where semantic actor is the right-hand entity ("X was acquired by Y" -> Y ACQUIRED X)
+PASSIVE_REVERSE_CUE_RE = re.compile(
+    r"\b(?:was|were|is|are|been)?\s*(?:acquired\s+by|purchased\s+by|bought\s+by|operated\s+by|managed\s+by|maintained\s+by|controlled\s+by|diakuisisi\s+oleh|dioperasikan\s+oleh|dikelola\s+oleh|dikendalikan\s+oleh)\b",
+    re.IGNORECASE,
+)
+
+SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\bTbk\.)(?<!\bInc\.)(?<!\bLtd\.)(?<!\bCorp\.)(?<!\bDr\.)(?<!\bProf\.)(?<!\bIr\.)(?<!\bNo\.)(?<!\bPT\.)(?<!\bCV\.)(?<=[.!?])\s+|\n+"
 )
 
 ALIAS_PAREN_RE = re.compile(r"([A-Z][A-Za-z0-9\s&_-]{3,60})\s+\(([A-Z0-9-]{2,15})\)")
@@ -129,7 +139,7 @@ def _extract_local_deterministic(chunk: ChunkRecord) -> ChunkExtractionResult:
                         found_entities[raw_name].aliases.append(a)
 
     # 3. Extract explicit intra-sentence relationships
-    sentences = re.split(r"(?<=[.!?])\s+|\n+", text)
+    sentences = SENTENCE_SPLIT_RE.split(text)
     relationships: List[ExtractedRelationship] = []
     seen_edges = set()
 
@@ -160,7 +170,12 @@ def _extract_local_deterministic(chunk: ChunkRecord) -> ChunkExtractionResult:
         sent_mentions: List[Tuple[int, int, ExtractedEntity]] = []
         occupied_spans: List[Tuple[int, int]] = []
         for surf, ent in surface_to_entity:
-            for m in re.finditer(r"\b" + re.escape(surf) + r"\b", sent_stripped):
+            pat = (
+                (r"\b" if surf[0].isalnum() else r"(?<!\w)")
+                + re.escape(surf)
+                + (r"\b" if surf[-1].isalnum() else r"(?!\w)")
+            )
+            for m in re.finditer(pat, sent_stripped):
                 s_idx, e_idx = m.span()
                 if any(not (e_idx <= os or s_idx >= oe) for os, oe in occupied_spans):
                     continue
@@ -184,9 +199,11 @@ def _extract_local_deterministic(chunk: ChunkRecord) -> ChunkExtractionResult:
 
                 between_text = sent_stripped[end_a:pos_b]
                 matched_rel: Optional[RelationshipType] = None
+                cue_region = ""
                 for cue_re, rel_type in RELATIONSHIP_CUES:
                     if cue_re.search(between_text):
                         matched_rel = rel_type
+                        cue_region = between_text
                         break
 
                 # Fallback check across whole sentence if only 2 entities in sentence
@@ -194,10 +211,15 @@ def _extract_local_deterministic(chunk: ChunkRecord) -> ChunkExtractionResult:
                     for cue_re, rel_type in RELATIONSHIP_CUES:
                         if cue_re.search(sent_stripped):
                             matched_rel = rel_type
+                            cue_region = sent_stripped
                             break
 
                 is_inferred = False
                 confidence = 0.90
+                src_ent = ent_a
+                tgt_ent = ent_b
+                if matched_rel in (RelationshipType.OPERATES, RelationshipType.ACQUIRED) and PASSIVE_REVERSE_CUE_RE.search(cue_region):
+                    src_ent, tgt_ent = ent_b, ent_a
                 if matched_rel is None:
                     # Infer typed edge based on entity type semantics if adjacent in same clause
                     if (pos_b - end_a) <= 85:
@@ -215,13 +237,13 @@ def _extract_local_deterministic(chunk: ChunkRecord) -> ChunkExtractionResult:
                             matched_rel = RelationshipType.ASSOCIATED_WITH
 
                 if matched_rel is not None:
-                    edge_key = (ent_a.name, ent_b.name, matched_rel.value)
+                    edge_key = (src_ent.name, tgt_ent.name, matched_rel.value)
                     if edge_key not in seen_edges:
                         seen_edges.add(edge_key)
                         relationships.append(
                             ExtractedRelationship(
-                                source_entity=ent_a.name,
-                                target_entity=ent_b.name,
+                                source_entity=src_ent.name,
+                                target_entity=tgt_ent.name,
                                 relationship_type=matched_rel,
                                 is_inferred=is_inferred,
                                 confidence=confidence,
@@ -272,8 +294,9 @@ def validate_raw_llm_extraction_json(
             if not isinstance(item, dict):
                 warnings.append(f"Skipped non-object entity at index {idx}")
                 continue
-            if not item.get("evidence_quote"):
-                item["evidence_quote"] = chunk.text[:200]
+            if not isinstance(item.get("evidence_quote"), str) or not item["evidence_quote"].strip():
+                warnings.append(f"Rejected ungrounded entity at index {idx}: missing evidence_quote")
+                continue
             ent = ExtractedEntity.model_validate(item)
             valid_entities.append(ent)
         except ValidationError as verr:

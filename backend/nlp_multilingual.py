@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Set
 
-TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,30}")
+TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
 
 STOPWORDS_EN: Set[str] = {
     "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
@@ -43,6 +43,7 @@ GENERIC_QUERY_WORDS_EN: Set[str] = {
     "document", "documents", "report", "reported", "system", "company", "organization",
     "summary", "summarize", "overall", "themes", "trends", "communities", "main",
     "describe", "explain", "list", "show", "tell", "give", "find", "relationship",
+    "key", "entity", "entities", "cluster", "clusters", "systemic", "risk", "risks", "all",
 }
 
 GENERIC_QUERY_WORDS_ID: Set[str] = {
@@ -50,9 +51,10 @@ GENERIC_QUERY_WORDS_ID: Set[str] = {
     "dimana", "jelaskan", "ringkas", "ringkasan", "rangkum", "rangkuman", "sebutkan",
     "tunjukkan", "berikan", "temukan", "cari", "dampak", "berdampak", "penyebab",
     "menyebabkan", "disebabkan", "sebab", "akibat", "hubungan", "keterkaitan",
-    "terkait", "dokumen", "laporan", "sistem", "perusahaan", "organisasi", "regulasi",
-    "peraturan", "utama", "keseluruhan", "tema", "tren", "risiko", "komunitas",
+    "terkait", "dokumen", "laporan", "sistem", "perusahaan", "organisasi",
+    "utama", "keseluruhan", "tema", "tren", "risiko", "komunitas",
     "klaster", "jalur", "rantai", "memengaruhi", "mempengaruhi", "terhadap", "serta",
+    "entitas", "semua",
 }
 
 GENERIC_QUERY_WORDS: Set[str] = GENERIC_QUERY_WORDS_EN | GENERIC_QUERY_WORDS_ID
@@ -60,15 +62,22 @@ GENERIC_QUERY_WORDS: Set[str] = GENERIC_QUERY_WORDS_EN | GENERIC_QUERY_WORDS_ID
 # Bidirectional Indonesian <-> English domain glossary for cross-lingual evidence alignment
 _CROSS_LINGUAL_PAIRS = [
     ("insiden", "incident"),
+    ("insiden", "incidents"),
     ("gangguan", "outage"),
+    ("gangguan", "outages"),
     ("gangguan", "disruption"),
     ("penalti", "penalty"),
+    ("penalti", "penalties"),
     ("denda", "penalty"),
+    ("denda", "penalties"),
     ("denda", "fine"),
+    ("denda", "fines"),
     ("ketersediaan", "uptime"),
     ("ketersediaan", "availability"),
     ("peraturan", "regulation"),
+    ("peraturan", "regulations"),
     ("regulasi", "regulation"),
+    ("regulasi", "regulations"),
     ("kebijakan", "policy"),
     ("akuisisi", "acquired"),
     ("mengakuisisi", "acquired"),
@@ -129,12 +138,22 @@ for _id_term, _en_term in _CROSS_LINGUAL_PAIRS:
     CROSS_LINGUAL_SYNONYMS.setdefault(_en_term, set()).add(_id_term)
 
 
+CLITIC_PROTECTED_ROOTS: Set[str] = {
+    "masalah", "jumlah", "sekolah", "langkah", "adalah", "telah", "salah", "bawah",
+    "wajah", "rumah", "tanah", "darah", "sejarah", "daerah", "wilayah", "perintah",
+    "pemerintah", "pecah", "belah", "nyata", "dunia", "tanya", "hanya", "punya",
+    "mulia", "setia", "sediakala", "serakah", "sedekah", "berkah", "hikmah",
+    "ampun", "himpun", "rumpun", "maupun", "ataupun", "walaupun", "meskipun", "adapun",
+    "sebelah", "celah", "istilah", "bahkan", "silakan", "naskah", "nikah",
+}
+
+
 def normalize_token_variants(token: str) -> List[str]:
     """
     Normalize a single lowercase token safely for Indonesian + English matching:
     - preserves original token
     - extracts root from Indonesian reduplication (`dokumen-dokumen` -> `dokumen`)
-    - strips Indonesian clitics (`-nya`, `-lah`, `-kah`, `-pun`) for tokens >= 6 chars
+    - strips Indonesian clitics (`-nya`, `-lah`, `-kah`, `-pun`) safely while protecting root words
     """
     tok = token.strip().lower()
     if not tok:
@@ -146,12 +165,13 @@ def normalize_token_variants(token: str) -> List[str]:
         if len(parts) == 2 and parts[0] == parts[1] and len(parts[0]) >= 3 and parts[0] not in STOPWORDS:
             variants.append(parts[0])
 
-    for suffix in ("nya", "lah", "kah", "pun"):
-        if len(tok) >= 6 and tok.endswith(suffix):
-            root = tok[: -len(suffix)]
-            if len(root) >= 3 and root not in STOPWORDS and root not in variants:
-                variants.append(root)
-                break
+    if tok not in CLITIC_PROTECTED_ROOTS:
+        for suffix in ("nya", "lah", "kah", "pun"):
+            if len(tok) >= 6 and tok.endswith(suffix):
+                root = tok[: -len(suffix)]
+                if len(root) >= 3 and root not in STOPWORDS and root not in variants:
+                    variants.append(root)
+                    break
 
     return variants
 
@@ -161,12 +181,11 @@ def tokenize_multilingual(text: str) -> List[str]:
     raw_tokens = TOKEN_RE.findall(text.lower())
     out: List[str] = []
     for tok in raw_tokens:
-        if tok in STOPWORDS or len(tok) < 2:
+        if len(tok) < 2 or len(tok) > 40 or tok in STOPWORDS:
             continue
-        variants = normalize_token_variants(tok)
-        primary = variants[-1] if len(variants) > 1 else variants[0]
-        if primary not in STOPWORDS:
-            out.append(primary)
+        for v in normalize_token_variants(tok):
+            if v not in STOPWORDS:
+                out.append(v)
     return out
 
 

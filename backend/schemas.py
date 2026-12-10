@@ -4,7 +4,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class EntityType(str, Enum):
@@ -66,7 +66,14 @@ class UserCreateRequest(BaseModel):
     password: str = Field(..., min_length=8, max_length=200)
     role: Literal["admin", "analyst", "viewer"] = "viewer"
     is_active: bool = True
-    allowed_doc_ids: List[str] = Field(default_factory=lambda: ["*"])
+    allowed_doc_ids: Optional[List[str]] = Field(default_factory=lambda: ["*"])
+
+    @field_validator("allowed_doc_ids", mode="before")
+    @classmethod
+    def normalize_allowed_doc_ids(cls, value: Optional[List[str]]) -> List[str]:
+        if value is None or len(value) == 0:
+            return ["*"]
+        return value
 
 
 class UserUpdateRequest(BaseModel):
@@ -307,3 +314,13 @@ class ConfigUpdateRequest(BaseModel):
     similarity_threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     chunk_size_chars: Optional[int] = Field(default=None, ge=200, le=4000)
     chunk_overlap_chars: Optional[int] = Field(default=None, ge=0, le=1000)
+
+    @model_validator(mode="after")
+    def validate_chunk_bounds(self) -> "ConfigUpdateRequest":
+        if (
+            self.chunk_size_chars is not None
+            and self.chunk_overlap_chars is not None
+            and self.chunk_overlap_chars >= self.chunk_size_chars
+        ):
+            raise ValueError("chunk_overlap_chars must be strictly less than chunk_size_chars.")
+        return self

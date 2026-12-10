@@ -31,6 +31,15 @@ CSRF_HEADER_NAME = "X-CSRF-Token"
 MAX_LOGIN_ATTEMPTS_WINDOW = 5
 LOGIN_WINDOW_SECONDS = 600.0  # 10 minutes
 _DEV_FALLBACK_WARNED = False
+_DUMMY_PASSWORD_HASH: Optional[str] = None
+
+
+def _get_dummy_password_hash() -> str:
+    """Lazily compute a single static PBKDF2 dummy hash for constant-time user-miss checks."""
+    global _DUMMY_PASSWORD_HASH
+    if _DUMMY_PASSWORD_HASH is None:
+        _DUMMY_PASSWORD_HASH = hash_password("dummy-comparison-password-value")
+    return _DUMMY_PASSWORD_HASH
 
 
 def utc_now() -> datetime:
@@ -220,7 +229,8 @@ class DatabaseRateLimiterStore(RateLimiterStore):
         db_path: Optional[str] = None,
     ) -> None:
         cutoff = time.time() - window_seconds
-        try:
+
+        def _run_check() -> None:
             with get_db_connection(db_path) as conn:
                 conn.execute("DELETE FROM login_rate_limits WHERE attempt_ts <= ?", (cutoff,))
                 for key in bucket_keys:
@@ -233,8 +243,18 @@ class DatabaseRateLimiterStore(RateLimiterStore):
                             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                             detail="Too many failed login attempts. Please wait 10 minutes before trying again.",
                         )
-        except sqlite3.OperationalError:
-            self._ensure_schema(db_path)
+
+        try:
+            _run_check()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                self._ensure_schema(db_path)
+                _run_check()
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Authentication service temporarily busy. Please retry shortly.",
+                ) from exc
 
     def record_failure(self, bucket_keys: Tuple[str, ...], db_path: Optional[str] = None) -> None:
         now_ts = time.time()
@@ -468,7 +488,7 @@ def authenticate_user_credentials(
 
     # Constant-time dummy check if user does not exist to prevent timing enumeration
     if not user_row:
-        verify_password(password, hash_password("dummy-comparison-password-value"))
+        verify_password(password, _get_dummy_password_hash())
         record_failed_login_attempt(ip_address, clean_id, db_path=db_path)
         record_audit_event(
             tenant_id="system",
@@ -645,14 +665,27 @@ def resolve_session_principal(
                     detail="Session has been revoked. Please sign in again.",
                 )
 
-            # Check if user exists in local DB
             u_row = conn.execute(
                 "SELECT user_id, tenant_id, username, email, full_name, role, is_active, allowed_doc_ids_json, token_version FROM users WHERE user_id = ?",
                 (payload["uid"],),
             ).fetchone()
 
+        # Run seed_default_users OUTSIDE any open connection to prevent SQLite write deadlocks
+        if not u_row:
+            seed_default_users(db_path)
+            with get_db_connection(db_path) as conn:
+                u_row = conn.execute(
+                    "SELECT user_id, tenant_id, username, email, full_name, role, is_active, allowed_doc_ids_json, token_version FROM users WHERE user_id = ?",
+                    (payload["uid"],),
+                ).fetchone()
+
+        # Compute placeholder PBKDF2 hash outside DB transaction if serverless sync needs to insert user
+        sync_pw_hash = (
+            hash_password("serverless-sync-" + secrets.token_hex(8)) if not u_row else ""
+        )
+
+        with get_db_connection(db_path, immediate=True) as conn:
             if not u_row:
-                seed_default_users(db_path)
                 u_row = conn.execute(
                     "SELECT user_id, tenant_id, username, email, full_name, role, is_active, allowed_doc_ids_json, token_version FROM users WHERE user_id = ?",
                     (payload["uid"],),
@@ -686,7 +719,7 @@ def resolve_session_principal(
                         payload["usr"],
                         payload["eml"],
                         payload.get("fn", ""),
-                        hash_password("serverless-sync-" + secrets.token_hex(8)),
+                        sync_pw_hash,
                         payload["rol"],
                         payload.get("act", 1),
                         payload.get("docs", '["*"]'),
@@ -798,7 +831,7 @@ def revoke_all_user_sessions(
 ) -> int:
     """Revoke all active sessions for a specific user and increment token_version atomically."""
     now_iso = utc_now_iso()
-    with get_db_connection(db_path) as conn:
+    with get_db_connection(db_path, immediate=True) as conn:
         conn.execute(
             """
             UPDATE users
@@ -834,7 +867,7 @@ def rotate_user_token_version_for_password_change(
     now = utc_now()
     now_iso = now.isoformat()
     preserved_csrf: Optional[str] = None
-    with get_db_connection(db_path) as conn:
+    with get_db_connection(db_path, immediate=True) as conn:
         if current_raw_token:
             old_sid = hash_session_token(current_raw_token)
             sess_row = conn.execute(
