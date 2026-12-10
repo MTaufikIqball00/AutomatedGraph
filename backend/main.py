@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.parse
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Literal, Optional, Set, Tuple
 
@@ -50,7 +51,7 @@ from backend.config import ROLE_PERMISSION_MATRIX, Principal, settings
 from backend.database import get_db_connection, get_db_path, init_db
 from backend.demo_fixtures import SYNTHETIC_DEMO_DOCUMENTS
 from backend.evaluation import run_comparative_evaluation
-from backend.generation import synthesize_grounded_answer
+from backend.generation import synthesize_grounded_answer, verify_answer_citations
 from backend.graph_store import KnowledgeGraphStore, utc_now_iso
 from backend.ingestion import compute_doc_id
 from backend.pipeline import (
@@ -62,6 +63,7 @@ from backend.pipeline import (
 )
 from backend.retrieval import execute_hybrid_retrieval
 from backend.schemas import (
+    ApiKeyCreateRequest,
     ConfigUpdateRequest,
     DocumentACLUpdateRequest,
     DocumentSummary,
@@ -75,6 +77,7 @@ from backend.schemas import (
 )
 from backend.security import (
     CypherGuard,
+    hash_api_key,
     require_permission,
     require_role,
     resolve_principal,
@@ -1688,6 +1691,145 @@ def get_graph_subgraph(
     )
 
 
+@app.get("/api/graph/export")
+def export_subgraph(
+    request: Request,
+    export_format: Literal["json", "markdown"] = Query(default="json", alias="format"),
+    search: Optional[str] = Query(default=None),
+    entity_type: Optional[str] = Query(default=None),
+    relationship_type: Optional[str] = Query(default=None),
+    doc_id: Optional[str] = Query(default=None),
+    include_inferred: bool = Query(default=True),
+    limit_nodes: int = Query(default=100, ge=1, le=250),
+    principal: Principal = Depends(resolve_principal),
+) -> Response:
+    """Export the ACL-filtered Knowledge Graph subgraph with verbatim provenance as JSON or Markdown."""
+    require_permission(principal, "graph:read")
+    try:
+        if search:
+            CypherGuard.reject_raw_cypher(search)
+            CypherGuard.assert_safe_parameter_value(search)
+        if entity_type:
+            entity_type = CypherGuard.validate_label(entity_type, "entity_type")
+        if relationship_type:
+            relationship_type = CypherGuard.validate_label(relationship_type, "relationship_type")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    all_auth_docs = get_authorized_doc_ids_for_principal(principal)
+    if doc_id and doc_id not in set(all_auth_docs):
+        record_audit_event(
+            tenant_id=principal.tenant_id,
+            actor_user_id=principal.user_id,
+            actor_username=principal.username,
+            actor_role=principal.role,
+            action="graph.export",
+            target_type="document",
+            target_id=doc_id,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "unauthorized_doc_id_filter"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: you are not authorized to export graph artifacts for that document.",
+        )
+
+    scoped_doc_ids = [doc_id] if doc_id else all_auth_docs
+    store = KnowledgeGraphStore()
+    subgraph = store.explore_subgraph(
+        tenant_id=principal.tenant_id,
+        search_query=search,
+        entity_type=entity_type,
+        relationship_type=relationship_type,
+        doc_id=doc_id,
+        doc_ids=scoped_doc_ids,
+        include_inferred=include_inferred,
+        limit_nodes=limit_nodes,
+    )
+    exported_at = utc_now_iso()
+    record_audit_event(
+        tenant_id=principal.tenant_id,
+        actor_user_id=principal.user_id,
+        actor_username=principal.username,
+        actor_role=principal.role,
+        action="graph.export",
+        target_type="graph",
+        target_id=doc_id or "subgraph",
+        status="success",
+        ip_address=_client_ip(request),
+        details={
+            "format": export_format,
+            "returned_nodes": subgraph["returned_nodes"],
+            "returned_edges": subgraph["returned_edges"],
+        },
+    )
+
+    if export_format == "markdown":
+        lines = [
+            "# Automated GraphRAG — Knowledge Graph Subgraph Export",
+            "",
+            f"- **Exported At:** `{exported_at}`",
+            f"- **Tenant ID:** `{principal.tenant_id}`",
+            f"- **Exported By:** `{principal.username}` (`{principal.role}`)",
+            f"- **Filters:** search=`{search or 'none'}`, entity_type=`{entity_type or 'all'}`, relationship_type=`{relationship_type or 'all'}`, include_inferred=`{include_inferred}`",
+            f"- **Subgraph Scope:** {subgraph['returned_nodes']} / {subgraph['total_graph_nodes']} nodes, {subgraph['returned_edges']} / {subgraph['total_graph_edges']} edges",
+            "",
+            "## Entities",
+            "",
+            "| Canonical Name | Type | Confidence | Community | Aliases | Description |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for node in subgraph["nodes"]:
+            aliases = ", ".join(node.get("aliases") or []) or "—"
+            desc = str(node.get("description") or "").replace("|", "\\|").replace("\n", " ")
+            name = str(node.get("canonical_name") or "").replace("|", "\\|")
+            lines.append(
+                f"| {name} | `{node.get('entity_type')}` | {round(float(node.get('confidence', 0)) * 100)}% | `{node.get('community_id') or 'none'}` | {aliases} | {desc} |"
+            )
+        lines.extend(["", "## Relationships & Provenance", ""])
+        for edge in subgraph["edges"]:
+            kind = "Inferred" if edge.get("is_inferred") else "Explicit"
+            src_doc = edge.get("filename") or edge.get("doc_id") or "unknown"
+            quote = str(edge.get("evidence_quote") or "").replace("\n", " ")
+            lines.append(
+                f"- **{edge.get('source_name')}** `-[{edge.get('relationship_type')}]->` **{edge.get('target_name')}** "
+                f"({kind}, conf={edge.get('confidence')}, doc=`{src_doc}`, chunk=`{edge.get('chunk_id')}`)\n"
+                f"  > \"{quote}\""
+            )
+        return Response(
+            content="\n".join(lines),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="graph-subgraph-export.md"'},
+        )
+
+    payload = {
+        "exported_at": exported_at,
+        "tenant_id": principal.tenant_id,
+        "exported_by": principal.username,
+        "filters": {
+            "search": search,
+            "entity_type": entity_type,
+            "relationship_type": relationship_type,
+            "doc_id": doc_id,
+            "include_inferred": include_inferred,
+            "limit_nodes": limit_nodes,
+        },
+        "stats": {
+            "returned_nodes": subgraph["returned_nodes"],
+            "returned_edges": subgraph["returned_edges"],
+            "total_graph_nodes": subgraph["total_graph_nodes"],
+            "total_graph_edges": subgraph["total_graph_edges"],
+        },
+        "nodes": subgraph["nodes"],
+        "edges": subgraph["edges"],
+    }
+    return JSONResponse(
+        content=payload,
+        headers={"Content-Disposition": 'attachment; filename="graph-subgraph-export.json"'},
+    )
+
+
 @app.get("/api/graph/communities")
 def list_communities(
     principal: Principal = Depends(resolve_principal),
@@ -1909,6 +2051,11 @@ def execute_query(
     )
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    citation_verification = verify_answer_citations(
+        answer=gen["answer"],
+        citations=gen["citations"],
+        graph_paths=ret["graph_paths"],
+    )
     now = utc_now_iso()
     q_hash = hashlib.sha256(
         f"{principal.tenant_id}::{req.question}::{time.time_ns()}".encode("utf-8")
@@ -1922,6 +2069,7 @@ def execute_query(
         "contradictions_count": len(gen["contradictions_detected"]),
         "prompt_injection_warnings_count": len(gen["prompt_injection_warnings"]),
         "authorized_doc_count": len(authorized_doc_ids),
+        "citation_grounding_ratio": citation_verification["grounding_ratio"],
         "llm_provider": settings.llm_provider,
         "embedding_provider": settings.embedding_provider,
     }
@@ -1966,6 +2114,7 @@ def execute_query(
         retrieval_explanation=ret["retrieval_explanation"],
         latency_ms=latency_ms,
         metrics=metrics,
+        citation_verification=citation_verification,
     )
 
 
@@ -2174,6 +2323,169 @@ def update_runtime_config(
         "status": "updated",
         "config": cfg,
     }
+
+
+@app.get("/api/api-keys")
+def list_api_keys(
+    principal: Principal = Depends(resolve_principal),
+) -> List[Dict[str, Any]]:
+    """List tenant-scoped dynamic API keys without exposing secret key hashes (Admin role required)."""
+    require_role(principal, ("admin",), action_name="list_api_keys")
+    require_permission(principal, "users:manage")
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT key_id, tenant_id, name, key_prefix, role, allowed_doc_ids_json,
+                   status, created_by, created_at, expires_at, last_used_at,
+                   revoked_by, revoked_at
+            FROM api_keys
+            WHERE tenant_id = ?
+            ORDER BY created_at DESC
+            """,
+            (principal.tenant_id,),
+        ).fetchall()
+    result: List[Dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["allowed_doc_ids"] = json.loads(item.pop("allowed_doc_ids_json", '["*"]') or '["*"]')
+        result.append(item)
+    return result
+
+
+@app.post("/api/api-keys", status_code=status.HTTP_201_CREATED)
+def create_api_key(
+    req: ApiKeyCreateRequest,
+    request: Request,
+    principal: Principal = Depends(resolve_principal),
+) -> Dict[str, Any]:
+    """Create a tenant-scoped dynamic API key; plaintext secret is returned once."""
+    require_role(principal, ("admin",), action_name="create_api_key")
+    require_permission(principal, "users:manage")
+
+    clean_name = " ".join(req.name.strip().split())
+    if len(clean_name) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="API key name must contain at least 2 non-whitespace characters.",
+        )
+
+    allowed_docs = req.allowed_doc_ids if req.allowed_doc_ids is not None else ["*"]
+    if allowed_docs != ["*"]:
+        cleaned_docs = list(dict.fromkeys(d.strip() for d in allowed_docs if d.strip()))
+        with get_db_connection() as conn:
+            if cleaned_docs:
+                placeholders = ",".join("?" for _ in cleaned_docs)
+                found_rows = conn.execute(
+                    f"SELECT doc_id FROM documents WHERE tenant_id = ? AND doc_id IN ({placeholders})",
+                    (principal.tenant_id, *cleaned_docs),
+                ).fetchall()
+                found_ids = {str(r["doc_id"]) for r in found_rows}
+                invalid = [d for d in cleaned_docs if d not in found_ids]
+                if invalid:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"Unknown document IDs for tenant: {', '.join(invalid)}",
+                    )
+        allowed_docs = cleaned_docs
+
+    raw_secret = f"agk_{secrets.token_urlsafe(32)}"
+    key_prefix = raw_secret[:12]
+    key_digest = hash_api_key(raw_secret)
+    key_id = f"key-{secrets.token_hex(6)}"
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    expires_at = (now_dt + timedelta(days=req.expires_days)).isoformat() if req.expires_days else None
+
+    with get_db_connection(immediate=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO api_keys (
+                key_id, tenant_id, name, key_prefix, key_hash, role,
+                allowed_doc_ids_json, status, created_by, created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+            """,
+            (
+                key_id,
+                principal.tenant_id,
+                clean_name,
+                key_prefix,
+                key_digest,
+                req.role,
+                json.dumps(allowed_docs),
+                principal.user_id,
+                now,
+                expires_at,
+            ),
+        )
+
+    record_audit_event(
+        tenant_id=principal.tenant_id,
+        actor_user_id=principal.user_id,
+        actor_username=principal.username,
+        actor_role=principal.role,
+        action="api_key.create",
+        target_type="api_key",
+        target_id=key_id,
+        status="success",
+        ip_address=_client_ip(request),
+        details={"name": clean_name, "role": req.role, "allowed_doc_ids": allowed_docs, "expires_at": expires_at},
+    )
+    return {
+        "key_id": key_id,
+        "tenant_id": principal.tenant_id,
+        "name": clean_name,
+        "key_prefix": key_prefix,
+        "api_key": raw_secret,
+        "role": req.role,
+        "allowed_doc_ids": allowed_docs,
+        "status": "active",
+        "created_by": principal.user_id,
+        "created_at": now,
+        "expires_at": expires_at,
+    }
+
+
+@app.delete("/api/api-keys/{key_id}")
+def revoke_api_key(
+    key_id: str,
+    request: Request,
+    principal: Principal = Depends(resolve_principal),
+) -> Dict[str, Any]:
+    """Revoke a tenant-scoped dynamic API key immediately (Admin role required)."""
+    require_role(principal, ("admin",), action_name="revoke_api_key", target_id=key_id)
+    require_permission(principal, "users:manage", target_id=key_id)
+    now = utc_now_iso()
+    with get_db_connection(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT key_id, name, status FROM api_keys WHERE tenant_id = ? AND key_id = ?",
+            (principal.tenant_id, key_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="API key not found in tenant scope.")
+        if row["status"] == "revoked":
+            return {"status": "revoked", "key_id": key_id, "already_revoked": True}
+        conn.execute(
+            """
+            UPDATE api_keys
+            SET status = 'revoked', revoked_by = ?, revoked_at = ?
+            WHERE tenant_id = ? AND key_id = ?
+            """,
+            (principal.user_id, now, principal.tenant_id, key_id),
+        )
+
+    record_audit_event(
+        tenant_id=principal.tenant_id,
+        actor_user_id=principal.user_id,
+        actor_username=principal.username,
+        actor_role=principal.role,
+        action="api_key.revoke",
+        target_type="api_key",
+        target_id=key_id,
+        status="success",
+        ip_address=_client_ip(request),
+        details={"name": row["name"]},
+    )
+    return {"status": "revoked", "key_id": key_id, "revoked_at": now}
 
 
 # Serve Frontend UI static files if present (supports public/ for Vercel and frontend/ for local development)

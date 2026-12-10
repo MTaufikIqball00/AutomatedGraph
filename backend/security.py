@@ -1,9 +1,11 @@
 """Security, authentication, RBAC, Cypher injection guard, and prompt-injection defense."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 from fastapi import Cookie, Header, HTTPException, Request, status
@@ -95,6 +97,78 @@ def _sync_api_key_principal_with_db(base_principal: Principal) -> Principal:
     )
 
 
+def hash_api_key(raw_key: str) -> str:
+    """Compute irreversible SHA-256 hex digest for API key storage and lookup."""
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def _resolve_dynamic_api_key(raw_key: str) -> Optional[Principal]:
+    """Authenticate a tenant-scoped dynamic API key persisted in SQLite `api_keys`."""
+    key_digest = hash_api_key(raw_key)
+    query = """
+        SELECT key_id, tenant_id, name, role, allowed_doc_ids_json, status, expires_at
+        FROM api_keys
+        WHERE key_hash = ?
+    """
+    try:
+        with get_db_connection() as conn:
+            row = conn.execute(query, (key_digest,)).fetchone()
+    except sqlite3.OperationalError:
+        from backend.database import init_db
+
+        init_db()
+        with get_db_connection() as conn:
+            row = conn.execute(query, (key_digest,)).fetchone()
+
+    if not row:
+        return None
+    if row["status"] != "active":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="This API key has been revoked.",
+        )
+
+    expires_at = row["expires_at"]
+    if expires_at:
+        try:
+            exp_dt = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) >= exp_dt:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="This API key has expired.",
+                )
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid API key expiration metadata.",
+            ) from exc
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        with get_db_connection() as conn:
+            conn.execute(
+                "UPDATE api_keys SET last_used_at = ? WHERE tenant_id = ? AND key_id = ?",
+                (now_iso, row["tenant_id"], row["key_id"]),
+            )
+    except sqlite3.OperationalError:
+        pass
+
+    return Principal(
+        user_id=f"apikey:{row['key_id']}",
+        tenant_id=row["tenant_id"],
+        username=f"key:{row['name']}",
+        email="",
+        full_name=f"API Key ({row['name']})",
+        role=row["role"],
+        auth_method="api_key",
+        allowed_doc_ids=json.loads(row["allowed_doc_ids_json"] or '["*"]'),
+    )
+
+
 def resolve_principal(
     request: Request,
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
@@ -104,7 +178,7 @@ def resolve_principal(
 ) -> Principal:
     """
     Authenticate caller from validated server-side session cookie, Bearer session token,
-    or configured API key. Never trusts role or identity fields supplied by the client.
+    or configured/dynamic API key. Never trusts role or identity fields supplied by the client.
     """
     # 1. Explicit X-API-Key header
     api_key_map = settings.parse_api_keys()
@@ -112,16 +186,27 @@ def resolve_principal(
         clean_key = x_api_key.strip()
         if clean_key in api_key_map:
             return _sync_api_key_principal_with_db(api_key_map[clean_key])
+        dyn_principal = _resolve_dynamic_api_key(clean_key)
+        if dyn_principal is not None:
+            return dyn_principal
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid API key or unauthorized credentials.",
         )
 
-    # 2. Authorization: Bearer <token> (checks active user_sessions first, then api_key_map)
+    # 2. Authorization: Bearer <token> (static API key, dynamic API key, or signed session token)
     if authorization and authorization.lower().startswith("bearer "):
         bearer_val = authorization[7:].strip()
         if bearer_val in api_key_map:
             return _sync_api_key_principal_with_db(api_key_map[bearer_val])
+        if bearer_val.startswith("agk_"):
+            dyn_principal = _resolve_dynamic_api_key(bearer_val)
+            if dyn_principal is not None:
+                return dyn_principal
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid API key or unauthorized credentials.",
+            )
         return resolve_session_principal(bearer_val, require_csrf=False)
 
     # 3. HttpOnly Session Cookie (enforces CSRF token on state-changing HTTP methods)

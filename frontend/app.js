@@ -144,6 +144,12 @@ function resetWorkspaceState() {
   state.pendingDeleteDoc = null;
   state.pendingMergeMatch = null;
   state.lastQueryResult = null;
+  state.lastShortestPaths = [];
+
+  const apiSecretBanner = document.getElementById("api-key-secret-banner");
+  if (apiSecretBanner) apiSecretBanner.classList.add("hidden");
+  const apiPlainEl = document.getElementById("api-key-plaintext");
+  if (apiPlainEl) apiPlainEl.textContent = "";
 
   const badge = document.getElementById("principal-badge");
   if (badge) badge.textContent = "Authentication Required";
@@ -164,7 +170,7 @@ function resetWorkspaceState() {
   const qIn = document.getElementById("query-input");
   if (qIn) qIn.value = "";
 
-  ["documents-table-container", "uncertain-matches-container", "users-table-container", "audit-logs-container", "jobs-table-container", "logs-table-container"].forEach((id) => {
+  ["documents-table-container", "uncertain-matches-container", "users-table-container", "api-keys-table-container", "audit-logs-container", "jobs-table-container", "logs-table-container"].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.innerHTML = "";
   });
@@ -274,6 +280,46 @@ async function apiFetch(url, options = {}) {
     throw new Error("Server returned an unexpected non-JSON response.");
   }
   return parsed ?? {};
+}
+
+async function apiFetchText(url, options = {}) {
+  const resp = await fetch(url, {
+    credentials: "same-origin",
+    ...options,
+    headers: {
+      ...getHeaders(false),
+      ...(options.headers || {}),
+    },
+  });
+  const rawBody = await resp.text();
+  if (!resp.ok) {
+    let errText = rawBody ? rawBody.trim().slice(0, 180) : `HTTP ${resp.status}`;
+    try {
+      const parsed = rawBody ? JSON.parse(rawBody) : null;
+      if (parsed && (parsed.detail || parsed.message)) {
+        errText = parsed.detail || parsed.message;
+      }
+    } catch (_) {}
+    if (resp.status === 401) {
+      const hadCredentials = Boolean(state.principal || state.csrfToken || state.apiKey);
+      resetWorkspaceState();
+      openLoginModal(state.activeTab, hadCredentials ? errText : "");
+    }
+    throw new Error(errText);
+  }
+  return rawBody;
+}
+
+function triggerFileDownload(filename, content, mimeType) {
+  const blob = new window.Blob([content], { type: mimeType });
+  const blobUrl = window.URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = blobUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => window.URL.revokeObjectURL(blobUrl), 500);
 }
 
 /**
@@ -870,16 +916,21 @@ async function runShortestPathFinder() {
     });
     state.graphData.nodes = Array.from(nodeMap.values());
     state.graphData.edges = Array.from(edgeMap.values());
+    state.lastShortestPaths = res.paths || [];
 
     if (graphRenderer) {
-      graphRenderer.render(state.graphData.nodes, state.graphData.edges);
       if (res.found && res.paths && res.paths.length > 0) {
         const primary = res.paths[0];
+        graphRenderer.nodes = state.graphData.nodes;
+        graphRenderer.edges = state.graphData.edges;
         graphRenderer.setHighlightedPath(primary.node_ids || [], primary.edge_ids || []);
       } else if (srcId === tgtId) {
+        graphRenderer.nodes = state.graphData.nodes;
+        graphRenderer.edges = state.graphData.edges;
         graphRenderer.setHighlightedPath([srcId], []);
       } else {
-        graphRenderer.clearHighlightedPath();
+        graphRenderer.clearHighlightedPath(false);
+        graphRenderer.render(state.graphData.nodes, state.graphData.edges);
       }
     }
 
@@ -888,15 +939,21 @@ async function runShortestPathFinder() {
       if (res.found && res.paths && res.paths.length > 0) {
         resultBox.innerHTML = `
           <div class="flex flex-wrap items-center justify-between gap-2 font-semibold text-emerald-900 dark:text-emerald-200">
-            <span>${escapeHtml(res.message)}</span>
+            <span>${escapeHtml(res.message)} (Click a path to highlight &amp; inspect)</span>
             <span class="badge-success font-mono">${res.hop_count} hop(s)</span>
           </div>
           ${res.paths
             .map(
-              (p) => `
-            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-emerald-200/80 dark:border-emerald-800/70 font-mono text-xs text-slate-900 dark:text-slate-100 overflow-x-auto">
-              ${escapeHtml(p.path_text)}
-            </div>`
+              (p, idx) => `
+            <button type="button" data-path-index="${idx}" class="w-full text-left p-2.5 rounded bg-white dark:bg-slate-900 border ${
+                idx === 0
+                  ? "border-emerald-500 ring-1 ring-emerald-500"
+                  : "border-emerald-200/80 dark:border-emerald-800/70 hover:border-emerald-400"
+              } font-mono text-xs text-slate-900 dark:text-slate-100 overflow-x-auto block transition-colors">
+              <span class="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-400 mr-1.5">Path #${idx + 1}</span>${escapeHtml(
+                p.path_text
+              )}
+            </button>`
             )
             .join("")}
         `;
@@ -1237,10 +1294,20 @@ async function runQuery(e) {
       }),
     });
 
+    state.lastQueryResult = res;
+    const cv = res.citation_verification || {};
+    const cvRefs = Array.isArray(cv.cited_references) ? cv.cited_references : [];
+    const cvVerified = Array.isArray(cv.verified_citations) ? cv.verified_citations : [];
+    const cvUnverified = Array.isArray(cv.unverified_citations) ? cv.unverified_citations : [];
+    const cvBadge = cvRefs.length
+      ? `<span class="${cvUnverified.length ? "badge-warning" : "badge-success"} font-mono" title="Live answer reference grounding check">Refs: ${cvVerified.length}/${cvRefs.length} verified</span>`
+      : "";
+
     document.getElementById("query-result-container").classList.remove("hidden");
     document.getElementById("query-telemetry-badges").innerHTML = `
       <span class="badge-brand font-mono">Routed: ${escapeHtml(res.routed_strategy)}</span>
       ${renderStatusBadge(res.abstained ? "Abstained" : "Grounded")}
+      ${cvBadge}
       <span class="badge-neutral font-mono">${res.latency_ms} ms</span>
     `;
     document.getElementById("query-explanation").textContent = res.retrieval_explanation;
@@ -1571,7 +1638,173 @@ async function loadUsersAndAuditLogs() {
   deniedBox?.classList.add("hidden");
   adminContent?.classList.remove("hidden");
 
-  await Promise.all([loadUsersList(), loadAuditLogs(), refreshDocumentsCacheQuietly()]);
+  await Promise.all([loadUsersList(), loadApiKeys(), loadAuditLogs(), refreshDocumentsCacheQuietly()]);
+}
+
+function exportLastQuery(format) {
+  const res = state.lastQueryResult;
+  if (!res) {
+    showBanner("Run a query first before exporting its report.", "info");
+    return;
+  }
+  const qSlug = (res.query_id || "query-report").replace(/[^a-zA-Z0-9_-]/g, "_");
+  if (format === "json") {
+    triggerFileDownload(`${qSlug}.json`, JSON.stringify(res, null, 2), "application/json;charset=utf-8");
+    return;
+  }
+
+  const lines = [
+    "# Automated GraphRAG — Grounded Query Report",
+    "",
+    `- **Query ID:** \`${res.query_id}\``,
+    `- **Routed Strategy:** \`${res.routed_strategy}\``,
+    `- **Status:** ${res.abstained ? "Abstained (Insufficient Evidence)" : "Grounded"}`,
+    `- **Latency:** ${res.latency_ms} ms`,
+    "",
+    "## Question",
+    "",
+    res.question,
+    "",
+    "## Answer",
+    "",
+    res.answer,
+    "",
+  ];
+  if (res.citation_verification && Array.isArray(res.citation_verification.cited_references)) {
+    const cv = res.citation_verification;
+    lines.push(
+      "## Citation Verification",
+      "",
+      `- Verified: ${(cv.verified_citations || []).join(", ") || "none"}`,
+      `- Unverified: ${(cv.unverified_citations || []).join(", ") || "none"}`,
+      `- Grounding Ratio: ${cv.grounding_ratio ?? 0}`,
+      ""
+    );
+  }
+  if ((res.graph_paths || []).length) {
+    lines.push("## Knowledge Graph Paths", "");
+    res.graph_paths.forEach((p) => {
+      lines.push(`- **${p.path_id}** (conf=${p.min_confidence}, inferred=${p.has_inferred_edge}): \`${p.path_text}\``);
+    });
+    lines.push("");
+  }
+  if ((res.citations || []).length) {
+    lines.push("## Supporting Citations", "");
+    res.citations.forEach((c) => {
+      lines.push(
+        `- **[${c.citation_id}]** \`${c.filename}\` (p.${c.page_number}, section: ${c.section_title}, chunk: \`${c.chunk_id}\`)`,
+        `  > "${String(c.evidence_quote || "").replace(/\n/g, " ")}"`
+      );
+    });
+    lines.push("");
+  }
+  triggerFileDownload(`${qSlug}.md`, lines.join("\n"), "text/markdown;charset=utf-8");
+}
+
+async function exportActiveSubgraph(format) {
+  const search = document.getElementById("graph-search")?.value.trim() || "";
+  const entType = document.getElementById("graph-entity-type")?.value || "";
+  const relType = document.getElementById("graph-rel-type")?.value || "";
+  const incInferred = document.getElementById("graph-include-inferred")?.checked ?? true;
+  const params = new URLSearchParams({
+    format,
+    include_inferred: String(incInferred),
+    limit_nodes: "100",
+  });
+  if (search) params.set("search", search);
+  if (entType) params.set("entity_type", entType);
+  if (relType) params.set("relationship_type", relType);
+
+  try {
+    const text = await apiFetchText(`/api/graph/export?${params.toString()}`);
+    if (format === "json") {
+      triggerFileDownload("graph-subgraph-export.json", text, "application/json;charset=utf-8");
+    } else {
+      triggerFileDownload("graph-subgraph-export.md", text, "text/markdown;charset=utf-8");
+    }
+    showBanner(`Exported filtered subgraph as ${format.toUpperCase()}.`, "success");
+  } catch (err) {
+    showBanner(`Subgraph export failed: ${err.message}`, "error");
+  }
+}
+
+async function loadApiKeys() {
+  const container = document.getElementById("api-keys-table-container");
+  if (!container) return;
+  container.innerHTML = renderLoadingSkeleton(2);
+  try {
+    const keys = await apiFetch("/api/api-keys");
+    if (!keys.length) {
+      container.innerHTML = renderEmptyState({
+        title: "No Dynamic API Keys Issued",
+        description: "Generate a tenant-scoped API key above for CI pipelines or external integrations.",
+      });
+      return;
+    }
+    container.innerHTML = `
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Prefix</th>
+              <th>Name</th>
+              <th>Role</th>
+              <th>Status</th>
+              <th>Expires / Last Used</th>
+              <th class="text-right">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${keys
+              .map((k) => {
+                const isActive = k.status === "active";
+                const expLabel = k.expires_at ? `Exp: ${formatTimestamp(k.expires_at)}` : "No expiration";
+                const usedLabel = k.last_used_at ? `Used: ${formatTimestamp(k.last_used_at)}` : "Never used";
+                return `
+                  <tr>
+                    <td><code class="font-mono text-xs">${escapeHtml(k.key_prefix)}...</code></td>
+                    <td class="text-xs font-semibold text-slate-900 dark:text-slate-100">${escapeHtml(k.name)}</td>
+                    <td><span class="badge-brand font-mono uppercase">${escapeHtml(k.role)}</span></td>
+                    <td><span class="${isActive ? "badge-success" : "badge-danger"}">${escapeHtml(k.status)}</span></td>
+                    <td class="text-[11px] text-slate-500">
+                      <div>${expLabel}</div>
+                      <div>${usedLabel}</div>
+                    </td>
+                    <td class="text-right">
+                      ${
+                        isActive
+                          ? `<button type="button" class="btn-outline btn-xs text-rose-600 dark:text-rose-400" data-revoke-api-key="${escapeHtml(k.key_id)}">Revoke</button>`
+                          : `<span class="text-[11px] text-slate-400">Revoked</span>`
+                      }
+                    </td>
+                  </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+  } catch (err) {
+    container.innerHTML = renderErrorState(err.message);
+  }
+}
+
+async function revokeApiKey(keyId, btnEl = null) {
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Revoking...";
+  }
+  try {
+    await apiFetch(`/api/api-keys/${encodeURIComponent(keyId)}`, { method: "DELETE" });
+    showBanner(`Revoked API key '${keyId}'. All further requests using this key will fail.`, "success");
+    await loadApiKeys();
+  } catch (err) {
+    showBanner(`Failed to revoke API key: ${err.message}`, "error");
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Revoke";
+    }
+  }
 }
 
 async function refreshDocumentsCacheQuietly() {
@@ -2032,6 +2265,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     graphRenderer = new InteractiveGraphRenderer(svgEl, {
       onSelectNode: (node) => renderNodeInspector(node),
       onSelectEdge: (edge) => renderEdgeInspector(edge),
+      onClearSelection: () => {
+        const box = document.getElementById("graph-inspector-content");
+        if (box) {
+          box.innerHTML = `
+            <div class="text-center py-12 px-4 text-slate-500 dark:text-slate-400 text-xs">
+              Select any entity node or relationship edge in the canvas to inspect its canonical name, aliases, confidence score, source document, chunk ID, and verbatim evidence quote.
+            </div>
+          `;
+        }
+      },
     });
   }
 
@@ -2151,6 +2394,26 @@ document.addEventListener("DOMContentLoaded", async () => {
     const retryBtn = e.target.closest("[data-retry-action]");
     if (retryBtn && retryBtn.dataset.retryAction) {
       switchTab(retryBtn.dataset.retryAction, false);
+    }
+
+    const pathBtn = e.target.closest("[data-path-index]");
+    if (pathBtn) {
+      const idx = parseInt(pathBtn.dataset.pathIndex, 10);
+      const chosen = state.lastShortestPaths && state.lastShortestPaths[idx];
+      if (chosen && graphRenderer) {
+        graphRenderer.setHighlightedPath(chosen.node_ids || [], chosen.edge_ids || []);
+        renderPathProvenanceInspector(chosen);
+        document.querySelectorAll("[data-path-index]").forEach((btn, i) => {
+          btn.classList.toggle("border-emerald-500", i === idx);
+          btn.classList.toggle("ring-1", i === idx);
+          btn.classList.toggle("ring-emerald-500", i === idx);
+        });
+      }
+    }
+
+    const revokeKeyBtn = e.target.closest("[data-revoke-api-key]");
+    if (revokeKeyBtn && revokeKeyBtn.dataset.revokeApiKey) {
+      revokeApiKey(revokeKeyBtn.dataset.revokeApiKey, revokeKeyBtn);
     }
   });
 
@@ -2587,6 +2850,73 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   document.getElementById("graph-show-edge-labels")?.addEventListener("change", (e) => {
     if (graphRenderer) graphRenderer.setShowEdgeLabels(e.target.checked);
+  });
+  document.getElementById("graph-focus-depth")?.addEventListener("change", (e) => {
+    if (graphRenderer) graphRenderer.setFocusDepth(parseInt(e.target.value, 10));
+  });
+  document.getElementById("btn-export-graph-json")?.addEventListener("click", () => exportActiveSubgraph("json"));
+  document.getElementById("btn-export-graph-md")?.addEventListener("click", () => exportActiveSubgraph("markdown"));
+  document.getElementById("btn-export-qa-json")?.addEventListener("click", () => exportLastQuery("json"));
+  document.getElementById("btn-export-qa-md")?.addEventListener("click", () => exportLastQuery("markdown"));
+
+  // Dynamic Tenant API Keys form & banner
+  document.getElementById("api-key-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const nameEl = document.getElementById("api-key-name");
+    const roleEl = document.getElementById("api-key-role");
+    const expEl = document.getElementById("api-key-expires-days");
+    const btn = document.getElementById("btn-create-api-key");
+    const nameVal = nameEl?.value.trim() || "";
+    if (nameVal.length < 2) {
+      showBanner("Please enter an API key label (at least 2 characters).", "error");
+      return;
+    }
+    const payload = { name: nameVal, role: roleEl?.value || "analyst" };
+    if (expEl && expEl.value.trim()) {
+      const days = parseInt(expEl.value.trim(), 10);
+      if (Number.isFinite(days) && days >= 1) payload.expires_days = days;
+    }
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Generating...";
+    }
+    try {
+      const created = await apiFetch("/api/api-keys", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (nameEl) nameEl.value = "";
+      if (expEl) expEl.value = "";
+      const banner = document.getElementById("api-key-secret-banner");
+      const plainEl = document.getElementById("api-key-plaintext");
+      if (plainEl) plainEl.textContent = created.api_key || "";
+      if (banner) banner.classList.remove("hidden");
+      showBanner(`Generated API key '${created.name}'. Copy the secret now.`, "success");
+      await loadApiKeys();
+    } catch (err) {
+      showBanner(`API key creation failed: ${err.message}`, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Generate API Key";
+      }
+    }
+  });
+  document.getElementById("btn-copy-api-key")?.addEventListener("click", () => {
+    const keyText = document.getElementById("api-key-plaintext")?.textContent.trim();
+    if (!keyText) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard
+        .writeText(keyText)
+        .then(() => showBanner("API key copied to clipboard.", "success"))
+        .catch(() => showBanner("Clipboard permission denied by browser.", "error"));
+    }
+  });
+  document.getElementById("btn-dismiss-api-key-banner")?.addEventListener("click", () => {
+    const banner = document.getElementById("api-key-secret-banner");
+    const plainEl = document.getElementById("api-key-plaintext");
+    if (plainEl) plainEl.textContent = "";
+    if (banner) banner.classList.add("hidden");
   });
   document.getElementById("btn-zoom-in")?.addEventListener("click", () => graphRenderer?.zoomBy(1.2));
   document.getElementById("btn-zoom-out")?.addEventListener("click", () => graphRenderer?.zoomBy(0.84));
