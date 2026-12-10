@@ -7,7 +7,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional
 
-from backend.generation import synthesize_grounded_answer
+from backend.generation import synthesize_grounded_answer, verify_answer_citations
 from backend.retrieval import execute_hybrid_retrieval
 
 # Clearly labeled benchmark dataset designed for the 3-document synthetic enterprise fixture corpus
@@ -90,6 +90,7 @@ def _score_single_run(
     strategy: str,
     tenant_id: str,
     top_k_chunks: int = 3,
+    doc_ids: Optional[List[str]] = None,
     db_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute one benchmark question under a specific strategy and compute verified metrics."""
@@ -101,6 +102,7 @@ def _score_single_run(
         top_k_chunks=top_k_chunks,
         max_hops=2,
         include_inferred=True,
+        doc_ids=doc_ids,
         db_path=db_path,
     )
     gen = synthesize_grounded_answer(
@@ -126,14 +128,17 @@ def _score_single_run(
         else:
             matched = [f for f in expected_facts if f.lower() in answer_lower]
             fact_recall = round(len(matched) / max(1, len(expected_facts)), 4)
-            # Verify every [cit-XX] referenced in the answer exists in ret["citations"]
-            valid_cit_ids = {c.citation_id for c in gen["citations"]}
-            valid_path_ids = {p.path_id for p in ret["graph_paths"]}
-            has_valid_cit = len(valid_cit_ids) > 0 or len(valid_path_ids) > 0
-            citation_accuracy = 1.0 if has_valid_cit else 0.0
+            # Parse [cit-XX] and [pth-XX] references actually emitted in the answer and validate against retrieved items
+            cit_ver = verify_answer_citations(gen["answer"], gen["citations"], ret["graph_paths"])
+            citation_accuracy = float(cit_ver["grounding_ratio"]) if cit_ver["cited_references"] else 0.0
 
     distinct_docs = len({c.doc_id for c in gen["citations"]} | {d for p in ret["graph_paths"] for d in p.source_doc_ids})
-    multi_doc_coverage = 1.0 if distinct_docs >= question_spec["expected_doc_ids_min"] else round(distinct_docs / max(1, question_spec["expected_doc_ids_min"]), 4)
+    if should_abstain and gen["abstained"]:
+        multi_doc_coverage = 1.0
+    elif should_abstain:
+        multi_doc_coverage = 0.0
+    else:
+        multi_doc_coverage = 1.0 if distinct_docs >= question_spec["expected_doc_ids_min"] else round(distinct_docs / max(1, question_spec["expected_doc_ids_min"]), 4)
 
     return {
         "question_id": question_spec["id"],
@@ -154,19 +159,25 @@ def _score_single_run(
 
 
 def run_comparative_evaluation(
-    tenant_id: str, db_path: Optional[str] = None
+    tenant_id: str,
+    doc_ids: Optional[List[str]] = None,
+    db_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Run the benchmark suite comparing `vector_only` (Conventional RAG baseline)
-    against `hybrid` (Automated GraphRAG) and compute aggregate verified metrics.
+    against `hybrid` (Automated GraphRAG) within authorized document scope and compute verified metrics.
     """
     vector_results: List[Dict[str, Any]] = []
     graphrag_results: List[Dict[str, Any]] = []
 
     for q_spec in BENCHMARK_QUESTIONS:
         # Use top_k_chunks=2 for baseline vs hybrid so multi-document hop gaps are faithfully tested
-        v_res = _score_single_run(q_spec, strategy="vector_only", tenant_id=tenant_id, top_k_chunks=2, db_path=db_path)
-        g_res = _score_single_run(q_spec, strategy="hybrid", tenant_id=tenant_id, top_k_chunks=2, db_path=db_path)
+        v_res = _score_single_run(
+            q_spec, strategy="vector_only", tenant_id=tenant_id, top_k_chunks=2, doc_ids=doc_ids, db_path=db_path
+        )
+        g_res = _score_single_run(
+            q_spec, strategy="hybrid", tenant_id=tenant_id, top_k_chunks=2, doc_ids=doc_ids, db_path=db_path
+        )
         vector_results.append(v_res)
         graphrag_results.append(g_res)
 
@@ -200,6 +211,9 @@ def run_comparative_evaluation(
             }
         )
 
+    recall_delta_pct = (g_summary["avg_fact_recall"] - v_summary["avg_fact_recall"]) * 100
+    delta_sign = "+" if recall_delta_pct >= 0 else ""
+
     return {
         "dataset_label": "[SYNTHETIC BENCHMARK EVALUATION SUITE — 6 REPRESENTATIVE QUESTIONS]",
         "question_count": len(BENCHMARK_QUESTIONS),
@@ -208,7 +222,7 @@ def run_comparative_evaluation(
         "tradeoff_analysis": (
             f"Hybrid GraphRAG achieved {g_summary['avg_fact_recall']*100:.1f}% fact recall vs. "
             f"{v_summary['avg_fact_recall']*100:.1f}% for Vector-Only RAG "
-            f"(+{ (g_summary['avg_fact_recall'] - v_summary['avg_fact_recall'])*100:.1f}% gain, driven by "
+            f"({delta_sign}{recall_delta_pct:.1f}% delta, driven by "
             "multi-hop cross-document traversal and global community summaries), while incurring higher "
             f"average query latency ({g_summary['avg_latency_ms']:.2f} ms vs. {v_summary['avg_latency_ms']:.2f} ms). "
             "On simple single-hop lexical lookups, Conventional Vector RAG is faster and equally accurate."

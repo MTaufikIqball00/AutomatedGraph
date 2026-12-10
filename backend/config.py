@@ -1,11 +1,14 @@
 """Configuration management for Automated GraphRAG."""
 from __future__ import annotations
 
+import logging
 import os
 from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger("automated_graphrag.config")
 
 
 class Principal(BaseModel):
@@ -188,6 +191,10 @@ class AppSettings(BaseSettings):
         """Fail closed at startup or token signing if production security invariants are unmet."""
         if not self.is_production:
             return
+        if not self.require_auth:
+            raise RuntimeError(
+                "REQUIRE_AUTH=false is forbidden when APP_ENV=production."
+            )
         secret = (
             self.session_secret
             or os.environ.get("SESSION_SECRET")
@@ -202,6 +209,10 @@ class AppSettings(BaseSettings):
         if not origins:
             raise RuntimeError(
                 "ALLOWED_ORIGINS must specify explicit origins when APP_ENV=production."
+            )
+        if self.initial_admin_password == "Admin@GraphRAG2026!":
+            logger.warning(
+                "Default INITIAL_ADMIN_PASSWORD is active in APP_ENV=production; override credentials for live deployments."
             )
 
     def parse_api_keys(self) -> Dict[str, Principal]:

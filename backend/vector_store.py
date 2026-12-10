@@ -164,8 +164,16 @@ async def embed_texts_batch(
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue
+                if 400 <= resp.status_code < 500 and resp.status_code != 429:
+                    resp.raise_for_status()
                 resp.raise_for_status()
                 return resp
+            except httpx.HTTPStatusError as exc:
+                if 400 <= exc.response.status_code < 500 and exc.response.status_code != 429:
+                    raise RuntimeError(f"Embedding client error ({exc.response.status_code}): {exc}") from exc
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.5 * (2**attempt))
             except Exception as exc:
                 last_exc = exc
                 if attempt < 2:
@@ -337,15 +345,35 @@ def search_chunks_hybrid_vector_bm25(
     k1 = 1.5
     b = 0.75
 
+    local_q_vec: Optional[List[float]] = None
+
     scored_results: List[Dict[str, object]] = []
     for idx, r in enumerate(rows):
         emb_raw = r["embedding_json"]
-        c_vec: List[float] = json.loads(emb_raw) if emb_raw else []
-        if not c_vec or len(c_vec) != len(q_vec):
-            c_vec = compute_local_semantic_embedding(
-                f"{r['section_title']}\n{r['text']}", dim=len(q_vec)
+        c_vec: List[float] = []
+        if emb_raw:
+            try:
+                parsed_vec = json.loads(emb_raw)
+                if isinstance(parsed_vec, list):
+                    c_vec = parsed_vec
+            except Exception:
+                c_vec = []
+
+        c_model = str(r["embedding_model"] or "")
+        same_space = bool(c_vec) and len(c_vec) == len(q_vec) and (
+            not c_model or not q_model or c_model == q_model
+        )
+        if same_space:
+            vec_sim = max(0.0, cosine_similarity(q_vec, c_vec))
+        else:
+            # Never compare neural embeddings directly against mismatched dimensions/models via hash vectors;
+            # evaluate both query and chunk cleanly in the local semantic vector space.
+            if local_q_vec is None:
+                local_q_vec = compute_local_semantic_embedding(query, dim=settings.embedding_dim)
+            local_c_vec = compute_local_semantic_embedding(
+                f"{r['section_title']}\n{r['text']}", dim=settings.embedding_dim
             )
-        vec_sim = max(0.0, cosine_similarity(q_vec, c_vec))
+            vec_sim = max(0.0, cosine_similarity(local_q_vec, local_c_vec))
 
         # Compute BM25 score
         d_toks = doc_tokens_list[idx]

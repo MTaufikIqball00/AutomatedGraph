@@ -7,11 +7,13 @@ import json
 import logging
 import os
 import secrets
+import sqlite3
+import threading
 import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Literal, Optional, Set, Tuple
 
 from fastapi import (
     BackgroundTasks,
@@ -50,6 +52,7 @@ from backend.demo_fixtures import SYNTHETIC_DEMO_DOCUMENTS
 from backend.evaluation import run_comparative_evaluation
 from backend.generation import synthesize_grounded_answer
 from backend.graph_store import KnowledgeGraphStore, utc_now_iso
+from backend.ingestion import compute_doc_id
 from backend.pipeline import (
     ingest_and_index_document,
     ingest_and_index_document_async,
@@ -99,38 +102,72 @@ RUNTIME_SETTING_ALLOWED_KEYS = {
 }
 _RUNTIME_CONFIG_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 RUNTIME_CONFIG_CACHE_TTL_SEC = 5.0
+_INITIALIZED_DB_PATHS: Set[str] = set()
+_INIT_DB_LOCK = threading.Lock()
+
+
+def _ensure_db_initialized() -> Path:
+    """Initialize SQLite schema once per resolved DB path per worker process."""
+    resolved_path = get_db_path()
+    key = str(resolved_path)
+    with _INIT_DB_LOCK:
+        if key not in _INITIALIZED_DB_PATHS or not resolved_path.exists():
+            init_db(key)
+            _INITIALIZED_DB_PATHS.add(key)
+    return resolved_path
 
 
 def validate_ollama_base_url(raw_url: str) -> str:
-    """Validate ollama_base_url against SSRF targeting cloud metadata or invalid schemes."""
+    """Validate ollama_base_url against SSRF targeting cloud metadata, private hosts in prod, or invalid schemes."""
     cleaned = raw_url.strip().rstrip("/")
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="ollama_base_url must be a valid http:// or https:// URL with a hostname.",
         )
-    host = parsed.hostname.lower().strip("[]")
+    host = parsed.hostname.lower().strip("[]").rstrip(".")
     if host in {"metadata.google.internal", "metadata", "169.254.169.254", "fd00:ec2::254"}:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Blocked disallowed metadata host in ollama_base_url.",
+        )
+    # Reject bare numeric/hex/octal IPv4 obfuscations such as 2130706433, 0x7f000001, or 0177.0.0.1
+    if host.isdigit() or host.startswith("0x") or (
+        "." in host and all(part.isdigit() for part in host.split(".")) and any(len(p) > 1 and p.startswith("0") for p in host.split("."))
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Disallowed non-canonical numeric IP representation in ollama_base_url.",
         )
     try:
         ip_obj = ipaddress.ip_address(host)
-        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Disallowed link-local, multicast, or unspecified IP address in ollama_base_url.",
-            )
+        ip_targets = [ip_obj]
+        mapped_v4 = getattr(ip_obj, "ipv4_mapped", None)
+        if mapped_v4 is not None:
+            ip_targets.append(mapped_v4)
+        for target_ip in ip_targets:
+            if (
+                target_ip.is_link_local
+                or target_ip.is_multicast
+                or target_ip.is_unspecified
+                or target_ip.is_reserved
+                or (settings.is_production and (target_ip.is_private or target_ip.is_loopback))
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Disallowed link-local, metadata, multicast, reserved, or internal IP address in ollama_base_url.",
+                )
     except ValueError:
         pass
     return cleaned
 
 
-def _get_persisted_runtime_overrides(use_cache: bool = True) -> Dict[str, Any]:
-    """Read runtime configuration overrides from DB `runtime_settings` with short TTL cache."""
-    db_key = str(get_db_path())
+def _get_persisted_runtime_overrides(
+    use_cache: bool = True, tenant_id: Optional[str] = None
+) -> Dict[str, Any]:
+    """Read runtime configuration overrides from `runtime_settings` and tenant-scoped `tenant_runtime_settings`."""
+    db_key = f"{get_db_path()}::{tenant_id or '__global__'}"
     now_mono = time.monotonic()
     if use_cache and db_key in _RUNTIME_CONFIG_CACHE:
         cached_at, cached_vals = _RUNTIME_CONFIG_CACHE[db_key]
@@ -143,10 +180,19 @@ def _get_persisted_runtime_overrides(use_cache: bool = True) -> Dict[str, Any]:
             rows = conn.execute(
                 "SELECT setting_key, value_json FROM runtime_settings"
             ).fetchall()
-        for r in rows:
-            k = str(r["setting_key"])
-            if k in RUNTIME_SETTING_ALLOWED_KEYS:
-                overrides[k] = json.loads(r["value_json"])
+            for r in rows:
+                k = str(r["setting_key"])
+                if k in RUNTIME_SETTING_ALLOWED_KEYS:
+                    overrides[k] = json.loads(r["value_json"])
+            if tenant_id:
+                t_rows = conn.execute(
+                    "SELECT setting_key, value_json FROM tenant_runtime_settings WHERE tenant_id = ?",
+                    (tenant_id,),
+                ).fetchall()
+                for r in t_rows:
+                    k = str(r["setting_key"])
+                    if k in RUNTIME_SETTING_ALLOWED_KEYS:
+                        overrides[k] = json.loads(r["value_json"])
     except Exception:
         return {}
 
@@ -155,16 +201,20 @@ def _get_persisted_runtime_overrides(use_cache: bool = True) -> Dict[str, Any]:
 
 
 def load_persisted_runtime_config() -> None:
-    """Apply persisted runtime_settings overrides from DB onto runtime settings."""
-    overrides = _get_persisted_runtime_overrides(use_cache=False)
+    """Apply persisted default-tenant/global runtime_settings overrides onto runtime settings."""
+    overrides = _get_persisted_runtime_overrides(
+        use_cache=False, tenant_id=settings.initial_admin_tenant
+    )
     for k, v in overrides.items():
         if hasattr(settings, k):
             setattr(settings, k, v)
 
 
 def invalidate_runtime_config_cache() -> None:
-    """Clear cached runtime_settings for the active database."""
-    _RUNTIME_CONFIG_CACHE.pop(str(get_db_path()), None)
+    """Clear cached runtime_settings for the active database across all tenants."""
+    prefix = f"{get_db_path()}::"
+    for k in [key for key in _RUNTIME_CONFIG_CACHE if key.startswith(prefix)]:
+        _RUNTIME_CONFIG_CACHE.pop(k, None)
 
 
 @asynccontextmanager
@@ -173,6 +223,8 @@ async def lifespan(app: FastAPI) -> Iterator[None]:
     settings.validate_production_security()
     resolved_path = get_db_path()
     init_db(str(resolved_path))
+    with _INIT_DB_LOCK:
+        _INITIALIZED_DB_PATHS.add(str(resolved_path))
     load_persisted_runtime_config()
     recovered = mark_stale_running_jobs_failed(str(resolved_path))
     if recovered:
@@ -206,7 +258,8 @@ async def vercel_path_rewrite_middleware(request: Request, call_next):
     """Restore original API path if request was rewritten to index.py on Vercel."""
     scope = request.scope
     current_path = scope.get("path", "")
-    if current_path in ("/api/index.py", "/api/index", "/api", "/api/"):
+    is_vercel_rewrite = bool(os.environ.get("VERCEL")) or current_path in ("/api/index.py", "/api/index")
+    if is_vercel_rewrite and current_path in ("/api/index.py", "/api/index", "/api", "/api/"):
         headers = request.headers
         target_path = (
             headers.get("x-matched-path")
@@ -216,13 +269,19 @@ async def vercel_path_rewrite_middleware(request: Request, call_next):
         )
         if (not target_path or target_path in ("/api", "/api/index.py", "/api/index")) and "__url" in request.query_params:
             target_path = request.query_params.get("__url", "")
-            raw_qs = scope.get("query_string", b"").decode("utf-8")
-            params = urllib.parse.parse_qs(raw_qs)
-            clean_params = {k: v for k, v in params.items() if k != "__url"}
-            scope["query_string"] = urllib.parse.urlencode(clean_params, doseq=True).encode("utf-8")
 
         if target_path and target_path.startswith("/api/"):
-            clean_path = target_path.split("?")[0]
+            raw_qs = scope.get("query_string", b"").decode("utf-8")
+            params = urllib.parse.parse_qs(raw_qs, keep_blank_values=True)
+            params.pop("__url", None)
+            if "?" in target_path:
+                clean_path, embedded_qs = target_path.split("?", 1)
+                for ek, ev in urllib.parse.parse_qs(embedded_qs, keep_blank_values=True).items():
+                    if ek != "__url" and ek not in params:
+                        params[ek] = ev
+            else:
+                clean_path = target_path
+            scope["query_string"] = urllib.parse.urlencode(params, doseq=True).encode("utf-8")
             scope["path"] = clean_path
             scope["raw_path"] = clean_path.encode("utf-8")
 
@@ -234,12 +293,21 @@ def _client_ip(request: Request) -> str:
     if settings.trust_proxy_headers:
         xff = request.headers.get("x-forwarded-for", "").strip()
         if xff:
-            first_ip = xff.split(",")[0].strip()
-            if first_ip:
-                return first_ip[:64]
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            # Prefer the rightmost client IP added by the edge proxy unless single hop
+            for candidate in reversed(parts):
+                try:
+                    ipaddress.ip_address(candidate)
+                    return candidate[:64]
+                except ValueError:
+                    continue
         real_ip = request.headers.get("x-real-ip", "").strip()
         if real_ip:
-            return real_ip[:64]
+            try:
+                ipaddress.ip_address(real_ip)
+                return real_ip[:64]
+            except ValueError:
+                pass
     if request.client and request.client.host:
         return request.client.host
     return "127.0.0.1"
@@ -257,7 +325,7 @@ def get_auth_client_config() -> Dict[str, Any]:
 @app.get("/api/health")
 def health_check() -> Dict[str, Any]:
     """System health check without leaking secrets."""
-    init_db()
+    _ensure_db_initialized()
     with get_db_connection() as conn:
         doc_count = conn.execute("SELECT COUNT(*) AS c FROM documents").fetchone()["c"]
     return {
@@ -286,7 +354,7 @@ def login_endpoint(
     Authenticate user with username/email and password.
     Sets an HttpOnly, SameSite=Lax session cookie and returns CSRF token + user profile.
     """
-    init_db()
+    _ensure_db_initialized()
     ip_addr = _client_ip(request)
     user_agent = request.headers.get("user-agent", "")
     auth_result = authenticate_user_credentials(
@@ -328,15 +396,23 @@ def logout_endpoint(
     principal: Principal = Depends(resolve_principal),
 ) -> Dict[str, Any]:
     """Revoke the caller's active server-side session and clear session cookie."""
-    token_to_revoke: Optional[str] = session_cookie
-    if not token_to_revoke and authorization and authorization.lower().startswith("bearer "):
+    token_to_revoke: Optional[str] = None
+    if authorization and authorization.lower().startswith("bearer "):
         token_to_revoke = authorization[7:].strip()
+    if not token_to_revoke:
+        token_to_revoke = session_cookie
 
     revoked = False
     if token_to_revoke:
         revoked = revoke_session_by_token(token_to_revoke)
 
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=settings.effective_cookie_secure,
+    )
     record_audit_event(
         tenant_id=principal.tenant_id,
         actor_user_id=principal.user_id,
@@ -368,6 +444,7 @@ def change_password_endpoint(
             detail="New password must be different from your current password.",
         )
 
+    denied_pw_mismatch = False
     with get_db_connection() as conn:
         row = conn.execute(
             "SELECT user_id, password_hash FROM users WHERE tenant_id = ? AND user_id = ?",
@@ -377,32 +454,37 @@ def change_password_endpoint(
             raise HTTPException(status_code=404, detail="User account record not found.")
 
         if not verify_password(req.current_password, row["password_hash"]):
-            record_audit_event(
-                tenant_id=principal.tenant_id,
-                actor_user_id=principal.user_id,
-                actor_username=principal.username,
-                actor_role=principal.role,
-                action="auth.change_password",
-                target_type="user",
-                target_id=principal.user_id,
-                status="denied",
-                ip_address=_client_ip(request),
-                details={"reason": "incorrect_current_password"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Current password verification failed.",
+            denied_pw_mismatch = True
+        else:
+            new_hash = hash_password(req.new_password)
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE tenant_id = ? AND user_id = ?",
+                (new_hash, utc_now_iso(), principal.tenant_id, principal.user_id),
             )
 
-        new_hash = hash_password(req.new_password)
-        conn.execute(
-            "UPDATE users SET password_hash = ?, updated_at = ? WHERE tenant_id = ? AND user_id = ?",
-            (new_hash, utc_now_iso(), principal.tenant_id, principal.user_id),
+    if denied_pw_mismatch:
+        record_audit_event(
+            tenant_id=principal.tenant_id,
+            actor_user_id=principal.user_id,
+            actor_username=principal.username,
+            actor_role=principal.role,
+            action="auth.change_password",
+            target_type="user",
+            target_id=principal.user_id,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "incorrect_current_password"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password verification failed.",
         )
 
-    current_token: Optional[str] = session_cookie
-    if not current_token and authorization and authorization.lower().startswith("bearer "):
+    current_token: Optional[str] = None
+    if authorization and authorization.lower().startswith("bearer "):
         current_token = authorization[7:].strip()
+    if not current_token:
+        current_token = session_cookie
 
     refreshed = rotate_user_token_version_for_password_change(
         tenant_id=principal.tenant_id,
@@ -555,7 +637,7 @@ def create_user(
 
     if "@" not in email_clean or "." not in email_clean.split("@")[-1]:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Please provide a valid email address.",
         )
 
@@ -566,41 +648,47 @@ def create_user(
         json.dumps(req.allowed_doc_ids) if req.allowed_doc_ids is not None else '["*"]'
     )
 
-    with get_db_connection() as conn:
-        existing = conn.execute(
-            "SELECT user_id, username, email FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?",
-            (username_clean, email_clean),
-        ).fetchone()
-        if existing:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="A user with that username or email already exists.",
-            )
+    try:
+        with get_db_connection(immediate=True) as conn:
+            existing = conn.execute(
+                "SELECT user_id, username, email FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?",
+                (username_clean, email_clean),
+            ).fetchone()
+            if existing:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A user with that username or email already exists.",
+                )
 
-        conn.execute(
-            """
-            INSERT INTO users (
-                user_id, tenant_id, username, email, full_name, password_hash,
-                role, is_active, allowed_doc_ids_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id,
-                t_id,
-                username_clean,
-                email_clean,
-                req.full_name.strip(),
-                pw_hash,
-                req.role,
-                1 if req.is_active else 0,
-                allowed_docs_json,
-                now,
-                now,
-            ),
-        )
-        created_row = conn.execute(
-            "SELECT * FROM users WHERE user_id = ?", (user_id,)
-        ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO users (
+                    user_id, tenant_id, username, email, full_name, password_hash,
+                    role, is_active, allowed_doc_ids_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    t_id,
+                    username_clean,
+                    email_clean,
+                    req.full_name.strip(),
+                    pw_hash,
+                    req.role,
+                    1 if req.is_active else 0,
+                    allowed_docs_json,
+                    now,
+                    now,
+                ),
+            )
+            created_row = conn.execute(
+                "SELECT * FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A user with that username or email already exists.",
+        ) from exc
 
     sanitized = format_sanitized_user(created_row)
     sanitized["active_sessions"] = 0
@@ -619,7 +707,7 @@ def create_user(
             "created_username": username_clean,
             "role": req.role,
             "is_active": req.is_active,
-            "restricted_doc_scope": req.allowed_doc_ids is not None,
+            "restricted_doc_scope": bool(req.allowed_doc_ids and req.allowed_doc_ids != ["*"]),
         },
     )
     return sanitized
@@ -636,111 +724,120 @@ def update_user(
     require_permission(principal, "users:manage")
     t_id = principal.tenant_id
 
-    with get_db_connection() as conn:
-        target = conn.execute(
-            "SELECT * FROM users WHERE tenant_id = ? AND user_id = ?",
-            (t_id, user_id),
-        ).fetchone()
-        if not target:
-            raise HTTPException(status_code=404, detail="User not found in tenant scope.")
-
-        # Prevent self-lockout or self-demotion
-        if user_id == principal.user_id:
-            if req.is_active is False:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Administrators cannot deactivate their own active account.",
-                )
-            if req.role is not None and req.role != "admin":
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Administrators cannot demote their own role.",
-                )
-
-        # Prevent removing or deactivating the last active admin in the tenant
-        if target["role"] == "admin" and (
-            (req.role is not None and req.role != "admin") or req.is_active is False
-        ):
-            other_admins = conn.execute(
-                """
-                SELECT COUNT(*) AS c FROM users
-                WHERE tenant_id = ? AND role = 'admin' AND is_active = 1 AND user_id != ?
-                """,
+    new_pw_hash = hash_password(req.new_password) if req.new_password else None
+    try:
+        with get_db_connection(immediate=True) as conn:
+            target = conn.execute(
+                "SELECT * FROM users WHERE tenant_id = ? AND user_id = ?",
                 (t_id, user_id),
-            ).fetchone()["c"]
-            if int(other_admins) == 0:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Cannot deactivate or demote the last active administrator in the tenant.",
-                )
-
-        updates: List[str] = []
-        params: List[Any] = []
-        audit_changes: Dict[str, Any] = {}
-        revoke_sessions_needed = False
-
-        if req.full_name is not None:
-            updates.append("full_name = ?")
-            params.append(req.full_name.strip())
-            audit_changes["full_name"] = req.full_name.strip()
-
-        if req.email is not None:
-            email_clean = req.email.strip().lower()
-            if "@" not in email_clean:
-                raise HTTPException(status_code=422, detail="Invalid email address.")
-            dup = conn.execute(
-                "SELECT user_id FROM users WHERE LOWER(email) = ? AND user_id != ?",
-                (email_clean, user_id),
             ).fetchone()
-            if dup:
-                raise HTTPException(status_code=409, detail="Email is already in use by another user.")
-            updates.append("email = ?")
-            params.append(email_clean)
-            audit_changes["email"] = email_clean
+            if not target:
+                raise HTTPException(status_code=404, detail="User not found in tenant scope.")
 
-        if req.role is not None and req.role != target["role"]:
-            updates.append("role = ?")
-            params.append(req.role)
-            audit_changes["old_role"] = target["role"]
-            audit_changes["new_role"] = req.role
-            revoke_sessions_needed = True
+            # Prevent self-lockout or self-demotion
+            if user_id == principal.user_id:
+                if req.is_active is False:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Administrators cannot deactivate their own active account.",
+                    )
+                if req.role is not None and req.role != "admin":
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Administrators cannot demote their own role.",
+                    )
 
-        if req.is_active is not None and bool(req.is_active) != bool(target["is_active"]):
-            updates.append("is_active = ?")
-            params.append(1 if req.is_active else 0)
-            audit_changes["is_active"] = req.is_active
-            if not req.is_active:
+            # Prevent removing or deactivating the last active admin in the tenant
+            if target["role"] == "admin" and (
+                (req.role is not None and req.role != "admin") or req.is_active is False
+            ):
+                other_admins = conn.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM users
+                    WHERE tenant_id = ? AND role = 'admin' AND is_active = 1 AND user_id != ?
+                    """,
+                    (t_id, user_id),
+                ).fetchone()["c"]
+                if int(other_admins) == 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Cannot deactivate or demote the last active administrator in the tenant.",
+                    )
+
+            updates: List[str] = []
+            params: List[Any] = []
+            audit_changes: Dict[str, Any] = {}
+            revoke_sessions_needed = False
+
+            if req.full_name is not None:
+                updates.append("full_name = ?")
+                params.append(req.full_name.strip())
+                audit_changes["full_name"] = req.full_name.strip()
+
+            if req.email is not None:
+                email_clean = req.email.strip().lower()
+                if "@" not in email_clean:
+                    raise HTTPException(status_code=422, detail="Invalid email address.")
+                dup = conn.execute(
+                    "SELECT user_id FROM users WHERE LOWER(email) = ? AND user_id != ?",
+                    (email_clean, user_id),
+                ).fetchone()
+                if dup:
+                    raise HTTPException(status_code=409, detail="Email is already in use by another user.")
+                updates.append("email = ?")
+                params.append(email_clean)
+                audit_changes["email"] = email_clean
+
+            if req.role is not None and req.role != target["role"]:
+                updates.append("role = ?")
+                params.append(req.role)
+                audit_changes["old_role"] = target["role"]
+                audit_changes["new_role"] = req.role
                 revoke_sessions_needed = True
 
-        # Check if allowed_doc_ids was explicitly provided in payload (including null to clear restriction)
-        raw_fields_set = getattr(req, "model_fields_set", set())
-        if "allowed_doc_ids" in raw_fields_set:
-            allowed_json = (
-                json.dumps(req.allowed_doc_ids) if req.allowed_doc_ids is not None else '["*"]'
-            )
-            updates.append("allowed_doc_ids_json = ?")
-            params.append(allowed_json)
-            audit_changes["allowed_doc_ids"] = req.allowed_doc_ids
+            if req.is_active is not None and bool(req.is_active) != bool(target["is_active"]):
+                updates.append("is_active = ?")
+                params.append(1 if req.is_active else 0)
+                audit_changes["is_active"] = req.is_active
+                if not req.is_active:
+                    revoke_sessions_needed = True
 
-        if req.new_password:
-            updates.append("password_hash = ?")
-            params.append(hash_password(req.new_password))
-            audit_changes["password_reset_by_admin"] = True
-            revoke_sessions_needed = True
+            # Check if allowed_doc_ids was explicitly provided in payload (including null to clear restriction)
+            raw_fields_set = getattr(req, "model_fields_set", set())
+            if "allowed_doc_ids" in raw_fields_set:
+                allowed_json = (
+                    json.dumps(req.allowed_doc_ids) if req.allowed_doc_ids is not None else '["*"]'
+                )
+                if allowed_json != target["allowed_doc_ids_json"]:
+                    revoke_sessions_needed = True
+                updates.append("allowed_doc_ids_json = ?")
+                params.append(allowed_json)
+                audit_changes["allowed_doc_ids"] = req.allowed_doc_ids
 
-        if updates:
-            updates.append("updated_at = ?")
-            params.append(utc_now_iso())
-            params.extend([t_id, user_id])
-            conn.execute(
-                f"UPDATE users SET {', '.join(updates)} WHERE tenant_id = ? AND user_id = ?",
-                tuple(params),
-            )
+            if new_pw_hash:
+                updates.append("password_hash = ?")
+                params.append(new_pw_hash)
+                audit_changes["password_reset_by_admin"] = True
+                revoke_sessions_needed = True
 
-        updated_row = conn.execute(
-            "SELECT * FROM users WHERE tenant_id = ? AND user_id = ?",
-            (t_id, user_id),
-        ).fetchone()
+            if updates:
+                updates.append("updated_at = ?")
+                params.append(utc_now_iso())
+                params.extend([t_id, user_id])
+                conn.execute(
+                    f"UPDATE users SET {', '.join(updates)} WHERE tenant_id = ? AND user_id = ?",
+                    tuple(params),
+                )
+
+            updated_row = conn.execute(
+                "SELECT * FROM users WHERE tenant_id = ? AND user_id = ?",
+                (t_id, user_id),
+            ).fetchone()
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email or username conflict while updating user.",
+        ) from exc
 
     revoked_count = 0
     if revoke_sessions_needed:
@@ -964,10 +1061,18 @@ def get_overview_metrics(
 
         uncertain_count = conn.execute(
             f"""
-            SELECT COUNT(*) AS c FROM uncertain_matches
-            WHERE tenant_id = ? AND status = 'pending' AND doc_id IN ({placeholders})
+            SELECT COUNT(*) AS c FROM uncertain_matches um
+            WHERE um.tenant_id = ? AND um.status = 'pending' AND um.doc_id IN ({placeholders})
+              AND EXISTS (
+                  SELECT 1 FROM entity_mentions ema
+                  WHERE ema.tenant_id = um.tenant_id AND ema.entity_id = um.entity_a_id AND ema.doc_id IN ({placeholders})
+              )
+              AND EXISTS (
+                  SELECT 1 FROM entity_mentions emb
+                  WHERE emb.tenant_id = um.tenant_id AND emb.entity_id = um.entity_b_id AND emb.doc_id IN ({placeholders})
+              )
             """,
-            doc_params,
+            (t_id, *auth_doc_ids, *auth_doc_ids, *auth_doc_ids),
         ).fetchone()["c"]
 
         query_stats = conn.execute(
@@ -978,9 +1083,9 @@ def get_overview_metrics(
                 SUM(CASE WHEN abstained = 1 THEN 1 ELSE 0 END) AS abstained_queries,
                 SUM(prompt_injection_blocked) AS total_injections_blocked
             FROM query_logs
-            WHERE tenant_id = ?
+            WHERE tenant_id = ? AND (? = 'admin' OR user_id = ?)
             """,
-            (t_id,),
+            (t_id, principal.role, principal.user_id),
         ).fetchone()
 
         entity_type_rows = conn.execute(
@@ -1134,20 +1239,51 @@ async def upload_document(
 ) -> Any:
     """Validate, ingest, extract, and index an uploaded document (supports async job queuing)."""
     require_role(principal, ("admin", "analyst"))
-    raw_bytes = await file.read()
+    raw_bytes = await file.read(settings.max_upload_size_bytes + 1)
     filename = file.filename or "uploaded_document.txt"
     validate_upload_file(filename, file.content_type, raw_bytes)
 
-    vis_clean = visibility if visibility in ("tenant", "restricted", "private") else "tenant"
+    vis_clean = visibility.strip().lower()
+    if vis_clean not in ("tenant", "restricted", "private"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid visibility. Allowed values: 'tenant', 'restricted', 'private'.",
+        )
     roles_list = ["admin", "analyst", "viewer"]
-    if allowed_roles:
-        parsed_roles = [
-            r.strip()
-            for r in allowed_roles.split(",")
-            if r.strip() in ("admin", "analyst", "viewer")
-        ]
-        if parsed_roles:
-            roles_list = list(dict.fromkeys(["admin"] + parsed_roles))
+    if allowed_roles is not None and allowed_roles.strip():
+        raw_roles = [r.strip().lower() for r in allowed_roles.split(",") if r.strip()]
+        invalid_roles = [r for r in raw_roles if r not in ("admin", "analyst", "viewer")]
+        if invalid_roles:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid role(s) in allowed_roles: {invalid_roles}",
+            )
+        if raw_roles:
+            roles_list = list(dict.fromkeys(["admin"] + raw_roles))
+
+    target_doc_id = compute_doc_id(principal.tenant_id, filename)
+    with get_db_connection() as conn:
+        existing_doc = conn.execute(
+            "SELECT owner_user_id, visibility FROM documents WHERE tenant_id = ? AND doc_id = ?",
+            (principal.tenant_id, target_doc_id),
+        ).fetchone()
+    if existing_doc and principal.role != "admin" and existing_doc["owner_user_id"] != principal.user_id:
+        record_audit_event(
+            tenant_id=principal.tenant_id,
+            actor_user_id=principal.user_id,
+            actor_username=principal.username,
+            actor_role=principal.role,
+            action="documents.upload",
+            target_type="document",
+            target_id=target_doc_id,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "filename_collision_not_owner", "filename": filename},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: only administrators or the existing document owner may overwrite this document.",
+        )
 
     if async_mode and not _is_serverless_runtime():
         queued = prepare_queued_document_and_job(
@@ -1222,7 +1358,7 @@ async def upload_document(
         return result
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
 
@@ -1276,6 +1412,7 @@ def update_document_acl(
     require_role(principal, ("admin", "analyst"))
     t_id = principal.tenant_id
 
+    denied_acl_edit = False
     with get_db_connection() as conn:
         doc = conn.execute(
             "SELECT doc_id, filename, owner_user_id, allowed_user_ids_json FROM documents WHERE tenant_id = ? AND doc_id = ?",
@@ -1285,68 +1422,71 @@ def update_document_acl(
             raise HTTPException(status_code=404, detail="Document not found in tenant scope.")
 
         if principal.role != "admin" and doc["owner_user_id"] != principal.user_id:
-            record_audit_event(
-                tenant_id=t_id,
-                actor_user_id=principal.user_id,
-                actor_username=principal.username,
-                actor_role=principal.role,
-                action="documents.update_acl",
-                target_type="document",
-                target_id=doc_id,
-                status="denied",
-                ip_address=_client_ip(request),
-                details={"reason": "not_document_owner"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only administrators or the document owner can modify document access controls.",
-            )
-
-        valid_roles = [r for r in req.allowed_roles if r in ("admin", "analyst", "viewer")]
-        if "admin" not in valid_roles:
-            valid_roles.insert(0, "admin")
-
-        if req.allowed_user_ids is None:
-            try:
-                raw_existing = json.loads(doc["allowed_user_ids_json"] or "[]")
-                final_allowed_users = [
-                    str(u).strip() for u in (raw_existing if isinstance(raw_existing, list) else []) if str(u).strip()
-                ]
-            except Exception:
-                final_allowed_users = []
+            denied_acl_edit = True
         else:
-            cleaned_users = list(
-                dict.fromkeys(str(u).strip() for u in req.allowed_user_ids if str(u).strip())
-            )
-            if cleaned_users:
-                placeholders = ",".join("?" for _ in cleaned_users)
-                valid_rows = conn.execute(
-                    f"SELECT user_id FROM users WHERE tenant_id = ? AND user_id IN ({placeholders})",
-                    (t_id, *cleaned_users),
-                ).fetchall()
-                valid_set = {str(r["user_id"]) for r in valid_rows}
-                invalid_users = [u for u in cleaned_users if u not in valid_set]
-                if invalid_users:
-                    raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                        detail=f"Invalid or cross-tenant user ID(s) in allowed_user_ids: {invalid_users}",
-                    )
-            final_allowed_users = cleaned_users
+            valid_roles = [r for r in req.allowed_roles if r in ("admin", "analyst", "viewer")]
+            if "admin" not in valid_roles:
+                valid_roles.insert(0, "admin")
 
-        conn.execute(
-            """
-            UPDATE documents
-            SET visibility = ?, allowed_roles_json = ?, allowed_user_ids_json = ?, updated_at = ?
-            WHERE tenant_id = ? AND doc_id = ?
-            """,
-            (
-                req.visibility,
-                json.dumps(valid_roles),
-                json.dumps(final_allowed_users),
-                utc_now_iso(),
-                t_id,
-                doc_id,
-            ),
+            if req.allowed_user_ids is None:
+                try:
+                    raw_existing = json.loads(doc["allowed_user_ids_json"] or "[]")
+                    final_allowed_users = [
+                        str(u).strip() for u in (raw_existing if isinstance(raw_existing, list) else []) if str(u).strip()
+                    ]
+                except Exception:
+                    final_allowed_users = []
+            else:
+                cleaned_users = list(
+                    dict.fromkeys(str(u).strip() for u in req.allowed_user_ids if str(u).strip())
+                )
+                if cleaned_users:
+                    placeholders = ",".join("?" for _ in cleaned_users)
+                    valid_rows = conn.execute(
+                        f"SELECT user_id FROM users WHERE tenant_id = ? AND user_id IN ({placeholders})",
+                        (t_id, *cleaned_users),
+                    ).fetchall()
+                    valid_set = {str(r["user_id"]) for r in valid_rows}
+                    invalid_users = [u for u in cleaned_users if u not in valid_set]
+                    if invalid_users:
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail=f"Invalid or cross-tenant user ID(s) in allowed_user_ids: {invalid_users}",
+                        )
+                final_allowed_users = cleaned_users
+
+            conn.execute(
+                """
+                UPDATE documents
+                SET visibility = ?, allowed_roles_json = ?, allowed_user_ids_json = ?, updated_at = ?
+                WHERE tenant_id = ? AND doc_id = ?
+                """,
+                (
+                    req.visibility,
+                    json.dumps(valid_roles),
+                    json.dumps(final_allowed_users),
+                    utc_now_iso(),
+                    t_id,
+                    doc_id,
+                ),
+            )
+
+    if denied_acl_edit:
+        record_audit_event(
+            tenant_id=t_id,
+            actor_user_id=principal.user_id,
+            actor_username=principal.username,
+            actor_role=principal.role,
+            action="documents.update_acl",
+            target_type="document",
+            target_id=doc_id,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "not_document_owner"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators or the document owner can modify document access controls.",
         )
 
     record_audit_event(
@@ -1382,6 +1522,32 @@ def get_document_chunks(
 ) -> List[Dict[str, Any]]:
     """Retrieve preprocessed chunks for a specific authorized document in the caller's tenant."""
     require_permission(principal, "documents:read")
+    auth_docs = set(get_authorized_doc_ids_for_principal(principal))
+    if doc_id not in auth_docs:
+        with get_db_connection() as conn:
+            exists = conn.execute(
+                "SELECT doc_id FROM documents WHERE tenant_id = ? AND doc_id = ?",
+                (principal.tenant_id, doc_id),
+            ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Document not found in tenant scope.")
+        record_audit_event(
+            tenant_id=principal.tenant_id,
+            actor_user_id=principal.user_id,
+            actor_username=principal.username,
+            actor_role=principal.role,
+            action="documents.read_chunks",
+            target_type="document",
+            target_id=doc_id,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "document_acl_restricted"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: you do not have permission to view this restricted document.",
+        )
+
     with get_db_connection() as conn:
         doc = conn.execute(
             "SELECT doc_id, filename FROM documents WHERE tenant_id = ? AND doc_id = ?",
@@ -1389,25 +1555,6 @@ def get_document_chunks(
         ).fetchone()
         if not doc:
             raise HTTPException(status_code=404, detail="Document not found in tenant scope.")
-
-        auth_docs = set(get_authorized_doc_ids_for_principal(principal))
-        if doc_id not in auth_docs:
-            record_audit_event(
-                tenant_id=principal.tenant_id,
-                actor_user_id=principal.user_id,
-                actor_username=principal.username,
-                actor_role=principal.role,
-                action="documents.read_chunks",
-                target_type="document",
-                target_id=doc_id,
-                status="denied",
-                ip_address=_client_ip(request),
-                details={"reason": "document_acl_restricted"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access denied: you do not have permission to view this restricted document.",
-            )
 
         rows = conn.execute(
             """
@@ -1433,27 +1580,29 @@ def delete_document(
     auth_docs = set(get_authorized_doc_ids_for_principal(principal))
     with get_db_connection() as conn:
         doc = conn.execute(
-            "SELECT doc_id, filename FROM documents WHERE tenant_id = ? AND doc_id = ?",
+            "SELECT doc_id, filename, owner_user_id FROM documents WHERE tenant_id = ? AND doc_id = ?",
             (principal.tenant_id, doc_id),
         ).fetchone()
-        if not doc:
-            raise HTTPException(status_code=404, detail="Document not found in tenant scope.")
-        if doc_id not in auth_docs:
-            record_audit_event(
-                tenant_id=principal.tenant_id,
-                actor_user_id=principal.user_id,
-                actor_username=principal.username,
-                actor_role=principal.role,
-                action="documents.delete",
-                target_type="document",
-                target_id=doc_id,
-                status="denied",
-                ip_address=_client_ip(request),
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access denied: you are not authorized to delete this document.",
-            )
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found in tenant scope.")
+    is_owner_or_admin = principal.role == "admin" or doc["owner_user_id"] == principal.user_id
+    if doc_id not in auth_docs or not is_owner_or_admin:
+        record_audit_event(
+            tenant_id=principal.tenant_id,
+            actor_user_id=principal.user_id,
+            actor_username=principal.username,
+            actor_role=principal.role,
+            action="documents.delete",
+            target_type="document",
+            target_id=doc_id,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "not_owner_or_unauthorized"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: only administrators or the document owner can delete this document.",
+        )
 
     store = KnowledgeGraphStore()
     deleted = store.delete_document_and_artifacts(principal.tenant_id, doc_id)
@@ -1496,13 +1645,13 @@ def get_graph_subgraph(
 
     if entity_type:
         try:
-            CypherGuard.validate_label(entity_type)
+            entity_type = CypherGuard.validate_label(entity_type)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if relationship_type:
         try:
-            CypherGuard.validate_relationship_type(relationship_type)
+            relationship_type = CypherGuard.validate_relationship_type(relationship_type)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1617,15 +1766,23 @@ def list_uncertain_matches(
     with get_db_connection() as conn:
         rows = conn.execute(
             f"""
-            SELECT match_id, tenant_id, entity_a_id, entity_a_name,
-                   entity_b_id, entity_b_name, entity_type,
-                   similarity_score, reason, doc_id, status,
-                   resolved_by, resolved_at, resolution_note, created_at
-            FROM uncertain_matches
-            WHERE tenant_id = ? AND doc_id IN ({placeholders}){status_sql}
-            ORDER BY similarity_score DESC
+            SELECT um.match_id, um.tenant_id, um.entity_a_id, um.entity_a_name,
+                   um.entity_b_id, um.entity_b_name, um.entity_type,
+                   um.similarity_score, um.reason, um.doc_id, um.status,
+                   um.resolved_by, um.resolved_at, um.resolution_note, um.created_at
+            FROM uncertain_matches um
+            WHERE um.tenant_id = ? AND um.doc_id IN ({placeholders}){status_sql}
+              AND EXISTS (
+                  SELECT 1 FROM entity_mentions ema
+                  WHERE ema.tenant_id = um.tenant_id AND ema.entity_id = um.entity_a_id AND ema.doc_id IN ({placeholders})
+              )
+              AND EXISTS (
+                  SELECT 1 FROM entity_mentions emb
+                  WHERE emb.tenant_id = um.tenant_id AND emb.entity_id = um.entity_b_id AND emb.doc_id IN ({placeholders})
+              )
+            ORDER BY um.similarity_score DESC
             """,
-            (principal.tenant_id, *auth_doc_ids),
+            (principal.tenant_id, *auth_doc_ids, *auth_doc_ids, *auth_doc_ids),
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -1671,7 +1828,7 @@ def resolve_uncertain_match_endpoint(
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
     record_audit_event(
         tenant_id=principal.tenant_id,
@@ -1818,7 +1975,8 @@ def run_evaluation_endpoint(
 ) -> Dict[str, Any]:
     """Run the reproducible benchmark comparing Conventional Vector RAG vs. Hybrid GraphRAG."""
     require_role(principal, ("admin", "analyst"))
-    return run_comparative_evaluation(tenant_id=principal.tenant_id)
+    auth_doc_ids = get_authorized_doc_ids_for_principal(principal)
+    return run_comparative_evaluation(tenant_id=principal.tenant_id, doc_ids=auth_doc_ids)
 
 
 @app.get("/api/jobs")
@@ -1826,20 +1984,35 @@ def list_jobs(
     limit: int = Query(default=30, ge=1, le=100),
     principal: Principal = Depends(resolve_principal),
 ) -> List[Dict[str, Any]]:
-    """List genuine ingestion and pipeline jobs for the caller's tenant."""
+    """List genuine ingestion and pipeline jobs scoped to the caller's authorized documents."""
     require_permission(principal, "jobs:read")
+    auth_doc_ids = get_authorized_doc_ids_for_principal(principal)
     with get_db_connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT job_id, tenant_id, doc_id, job_type, status, stage,
-                   progress_pct, details_json, error_message, started_at, finished_at
-            FROM jobs
-            WHERE tenant_id = ?
-            ORDER BY started_at DESC
-            LIMIT ?
-            """,
-            (principal.tenant_id, limit),
-        ).fetchall()
+        if auth_doc_ids:
+            placeholders = ",".join("?" for _ in auth_doc_ids)
+            rows = conn.execute(
+                f"""
+                SELECT job_id, tenant_id, doc_id, job_type, status, stage,
+                       progress_pct, details_json, error_message, started_at, finished_at
+                FROM jobs
+                WHERE tenant_id = ? AND (doc_id IS NULL OR doc_id IN ({placeholders}))
+                ORDER BY started_at DESC
+                LIMIT ?
+                """,
+                (principal.tenant_id, *auth_doc_ids, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT job_id, tenant_id, doc_id, job_type, status, stage,
+                       progress_pct, details_json, error_message, started_at, finished_at
+                FROM jobs
+                WHERE tenant_id = ? AND doc_id IS NULL
+                ORDER BY started_at DESC
+                LIMIT ?
+                """,
+                (principal.tenant_id, limit),
+            ).fetchall()
     out: List[Dict[str, Any]] = []
     for r in rows:
         d = dict(r)
@@ -1853,7 +2026,7 @@ def get_job_status(
     job_id: str,
     principal: Principal = Depends(resolve_principal),
 ) -> Dict[str, Any]:
-    """Retrieve status and stage progress for a specific tenant-scoped pipeline job."""
+    """Retrieve status and stage progress for a specific authorized pipeline job."""
     require_permission(principal, "jobs:read")
     with get_db_connection() as conn:
         row = conn.execute(
@@ -1867,6 +2040,13 @@ def get_job_status(
         ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Pipeline job not found in tenant scope.")
+    if row["doc_id"]:
+        auth_docs = set(get_authorized_doc_ids_for_principal(principal))
+        if row["doc_id"] not in auth_docs:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: you are not authorized to inspect this document job.",
+            )
     d = dict(row)
     d["details"] = json.loads(d.pop("details_json", "{}") or "{}")
     return d
@@ -1877,7 +2057,7 @@ def list_query_logs(
     limit: int = Query(default=30, ge=1, le=100),
     principal: Principal = Depends(resolve_principal),
 ) -> List[Dict[str, Any]]:
-    """Return safe operational query telemetry logs scoped to the caller's tenant."""
+    """Return safe operational query telemetry logs (admins see tenant logs; others see own queries)."""
     require_permission(principal, "observability:read")
     with get_db_connection() as conn:
         rows = conn.execute(
@@ -1886,11 +2066,11 @@ def list_query_logs(
                    latency_ms, citation_count, graph_path_count,
                    prompt_injection_blocked, metrics_json, created_at
             FROM query_logs
-            WHERE tenant_id = ?
+            WHERE tenant_id = ? AND (? = 'admin' OR user_id = ?)
             ORDER BY created_at DESC
             LIMIT ?
             """,
-            (principal.tenant_id, limit),
+            (principal.tenant_id, principal.role, principal.user_id, limit),
         ).fetchall()
     out: List[Dict[str, Any]] = []
     for r in rows:
@@ -1904,10 +2084,10 @@ def list_query_logs(
 def get_sanitized_config(
     principal: Principal = Depends(resolve_principal),
 ) -> Dict[str, Any]:
-    """Return sanitized runtime configuration (never exposes secrets or API keys)."""
+    """Return sanitized runtime configuration scoped cleanly per tenant (never exposes secrets)."""
     require_permission(principal, "config:read")
     cfg = settings.to_sanitized_dict()
-    overrides = _get_persisted_runtime_overrides(use_cache=True)
+    overrides = _get_persisted_runtime_overrides(use_cache=True, tenant_id=principal.tenant_id)
     for k, v in overrides.items():
         if k in cfg:
             cfg[k] = v
@@ -1923,33 +2103,57 @@ def update_runtime_config(
     request: Request,
     principal: Principal = Depends(resolve_principal),
 ) -> Dict[str, Any]:
-    """Update and persist supported runtime model, embedding, and retrieval settings (Admin role required)."""
+    """Update and persist tenant-scoped runtime model, embedding, and retrieval settings (Admin role required)."""
     require_role(principal, ("admin",))
     update_data = req.model_dump(exclude_none=True)
     if "ollama_base_url" in update_data:
         update_data["ollama_base_url"] = validate_ollama_base_url(str(update_data["ollama_base_url"]))
 
+    current_overrides = _get_persisted_runtime_overrides(
+        use_cache=False, tenant_id=principal.tenant_id
+    )
+    eff_chunk_size = int(update_data.get("chunk_size_chars", current_overrides.get("chunk_size_chars", settings.chunk_size_chars)))
+    eff_chunk_overlap = int(update_data.get("chunk_overlap_chars", current_overrides.get("chunk_overlap_chars", settings.chunk_overlap_chars)))
+    if eff_chunk_overlap >= eff_chunk_size:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="chunk_overlap_chars must be strictly less than chunk_size_chars.",
+        )
+
     now = utc_now_iso()
-    with get_db_connection() as conn:
+    is_default_tenant = principal.tenant_id == settings.initial_admin_tenant
+    with get_db_connection(immediate=True) as conn:
         for k, v in update_data.items():
             if k in RUNTIME_SETTING_ALLOWED_KEYS:
                 conn.execute(
                     """
-                    INSERT INTO runtime_settings (setting_key, value_json, updated_by, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(setting_key) DO UPDATE SET
+                    INSERT INTO tenant_runtime_settings (tenant_id, setting_key, value_json, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, setting_key) DO UPDATE SET
                         value_json = excluded.value_json,
                         updated_by = excluded.updated_by,
                         updated_at = excluded.updated_at
                     """,
-                    (k, json.dumps(v), principal.user_id, now),
+                    (principal.tenant_id, k, json.dumps(v), principal.user_id, now),
                 )
-            if hasattr(settings, k):
+                if is_default_tenant:
+                    conn.execute(
+                        """
+                        INSERT INTO runtime_settings (setting_key, value_json, updated_by, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(setting_key) DO UPDATE SET
+                            value_json = excluded.value_json,
+                            updated_by = excluded.updated_by,
+                            updated_at = excluded.updated_at
+                        """,
+                        (k, json.dumps(v), principal.user_id, now),
+                    )
+            if is_default_tenant and hasattr(settings, k):
                 setattr(settings, k, v)
 
     invalidate_runtime_config_cache()
     cfg = settings.to_sanitized_dict()
-    overrides = _get_persisted_runtime_overrides(use_cache=False)
+    overrides = _get_persisted_runtime_overrides(use_cache=False, tenant_id=principal.tenant_id)
     for k, v in overrides.items():
         if k in cfg:
             cfg[k] = v

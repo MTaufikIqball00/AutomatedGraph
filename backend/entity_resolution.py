@@ -9,25 +9,31 @@ from typing import Dict, List, Optional, Set, Tuple
 from backend.schemas import EntityType, ExtractedEntity
 
 CORPORATE_SUFFIX_RE = re.compile(
-    r"\b(corporation|corp\.?|inc\.?|llc|ltd\.?|limited|plc)\s*$",
+    r"\b(corporation|corp\.?|inc\.?|llc|ltd\.?|limited|plc|tbk\.?|persero)\s*$",
+    re.IGNORECASE,
+)
+
+CORPORATE_PREFIX_RE = re.compile(
+    r"^(pt\.?|cv\.?|perum)\s+",
     re.IGNORECASE,
 )
 
 VERSION_OR_NUMBER_RE = re.compile(r"\b(v?\d+(?:\.\d+)*|us-east-\d|eu-central-\d|ap-southeast-\d|q[1-4]|type\s+i+|wave\s+\d+|inc-\d{4}-\d+|out-\d{4}-\d+|aud-\d{4}-\d+)\b", re.IGNORECASE)
 
-GEO_SUFFIX_TOKENS = {"us", "uk", "eu", "apac", "emea", "north", "south", "east", "west", "tokyo", "frankfurt", "london", "singapore"}
+GEO_SUFFIX_TOKENS = {"us", "uk", "eu", "apac", "emea", "north", "south", "east", "west", "tokyo", "frankfurt", "london", "singapore", "jakarta", "indonesia", "europe", "australia"}
 
 
 def normalize_entity_key(name: str, entity_type: EntityType) -> str:
     """
     Produce a canonical lookup key for an entity name.
-    Strips purely legal suffixes (Inc., Corp.) for ORGANIZATIONs while preserving meaningful
+    Strips purely legal suffixes/prefixes (Inc., Corp., PT, Tbk.) for ORGANIZATIONs while preserving meaningful
     distinguishing tokens (regions, versions, numbers).
     """
     cleaned = " ".join(name.strip().lower().split())
     cleaned = re.sub(r"['\"`]", "", cleaned)
     if entity_type == EntityType.ORGANIZATION:
         stripped = CORPORATE_SUFFIX_RE.sub("", cleaned).strip(" ,.-")
+        stripped = CORPORATE_PREFIX_RE.sub("", stripped).strip(" ,.-")
         if len(stripped) >= 3:
             cleaned = stripped
     return cleaned
@@ -69,12 +75,12 @@ def has_conflicting_distinguishers(name_a: str, name_b: str) -> Optional[str]:
     """
     nums_a = {m.group(0).lower() for m in VERSION_OR_NUMBER_RE.finditer(name_a)}
     nums_b = {m.group(0).lower() for m in VERSION_OR_NUMBER_RE.finditer(name_b)}
-    if nums_a and nums_b and nums_a != nums_b:
+    if (nums_a or nums_b) and nums_a != nums_b:
         return f"Distinct version/identifier tokens ({sorted(nums_a)} vs {sorted(nums_b)})"
 
     tokens_a = set(re.findall(r"[a-z0-9]+", name_a.lower())) & GEO_SUFFIX_TOKENS
     tokens_b = set(re.findall(r"[a-z0-9]+", name_b.lower())) & GEO_SUFFIX_TOKENS
-    if tokens_a and tokens_b and tokens_a != tokens_b:
+    if (tokens_a or tokens_b) and tokens_a != tokens_b:
         return f"Distinct regional qualifiers ({sorted(tokens_a)} vs {sorted(tokens_b)})"
 
     return None
@@ -82,7 +88,8 @@ def has_conflicting_distinguishers(name_a: str, name_b: str) -> Optional[str]:
 
 def generate_acronym(name: str) -> str:
     """Generate uppercase acronym from multi-word entity name (ignoring stop prepositions)."""
-    words = [w for w in re.findall(r"[A-Za-z0-9]+", name) if w.lower() not in {"of", "the", "and", "for", "in"}]
+    stop_preps = {"of", "the", "and", "for", "in", "dan", "di", "dari", "untuk", "yang", "ke"}
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", name) if w.lower() not in stop_preps]
     if len(words) < 2:
         return ""
     return "".join(w[0].upper() for w in words)
@@ -175,15 +182,29 @@ class EntityResolver:
         # 3. Compare similarity against existing entities of the same type
         best_match: Optional[Dict[str, object]] = None
         best_score = 0.0
+        decided_merge_target: Optional[Dict[str, object]] = None
 
-        for (k_type, _), existing in self.by_key.items():
+        for (k_type, k_norm), existing in self.by_key.items():
             if k_type != ent_type:
                 continue
+            pair_sig = compute_pair_signature(self.tenant_id, ent_type, k_norm, norm_key)
+            prior_dec = self.resolution_decisions.get(pair_sig)
+            if prior_dec and prior_dec.get("decision") == "merged":
+                canon_k = str(prior_dec.get("canonical_key") or "").strip()
+                if canon_k and (ent_type, canon_k) in self.by_key:
+                    decided_merge_target = self.by_key[(ent_type, canon_k)]
+                else:
+                    decided_merge_target = existing
+                break
             existing_name = str(existing["canonical_name"])
             sim = compute_name_similarity(extracted.name, existing_name)
             if sim > best_score:
                 best_score = sim
                 best_match = existing
+
+        if decided_merge_target is not None:
+            self._merge_aliases_and_description(decided_merge_target, extracted)
+            return decided_merge_target, uncertain_records
 
         new_ent_id = compute_entity_id(self.tenant_id, norm_key, extracted.entity_type)
 
@@ -207,8 +228,9 @@ class EntityResolver:
                 else:
                     # Record as an uncertain match and DO NOT merge distinct entities
                     reason = conflict or f"Moderate surface similarity ({best_score:.2f}) below auto-merge threshold (0.93)"
+                    id_lo, id_hi = sorted([str(best_match["entity_id"]), new_ent_id])
                     match_hash = hashlib.sha256(
-                        f"{self.tenant_id}::{best_match['entity_id']}::{new_ent_id}".encode("utf-8")
+                        f"{self.tenant_id}::{id_lo}::{id_hi}".encode("utf-8")
                     ).hexdigest()[:12]
                     uncertain_records.append(
                         {

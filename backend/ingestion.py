@@ -63,8 +63,13 @@ def extract_text_from_file(
         return text, metadata
 
     if ext == ".pdf":
+        max_pdf_pages = 250
         try:
             reader = PdfReader(io.BytesIO(raw_bytes))
+            if len(reader.pages) > max_pdf_pages:
+                raise ValueError(
+                    f"PDF page count ({len(reader.pages)}) exceeds maximum supported limit ({max_pdf_pages})."
+                )
             pages_text: List[str] = []
             for idx, page in enumerate(reader.pages, start=1):
                 page_str = (page.extract_text() or "").strip()
@@ -235,12 +240,20 @@ def preprocess_and_chunk_document(
         )
 
     for page, section, b_text, b_start, b_end in blocks:
-        # If single block exceeds chunk_size_chars, split by sentences
+        # If single block exceeds chunk_size_chars, split by sentences (or hard slice if punctuation-free)
         if len(b_text) > chunk_size_chars:
             if buf_texts:
                 emit_chunk()
                 buf_texts = []
-            sentences = re.split(r"(?<=[.!?])\s+", b_text)
+            raw_sentences = re.split(r"(?<=[.!?])\s+", b_text)
+            sentences: List[str] = []
+            for rs in raw_sentences:
+                if len(rs) <= chunk_size_chars:
+                    sentences.append(rs)
+                else:
+                    step = max(100, chunk_size_chars - min(chunk_overlap_chars, chunk_size_chars // 3))
+                    for pos in range(0, len(rs), step):
+                        sentences.append(rs[pos : pos + chunk_size_chars])
             sub_buf = ""
             sub_start = b_start
             for sent in sentences:
@@ -253,25 +266,25 @@ def preprocess_and_chunk_document(
                     buf_end = sub_start + len(sub_buf)
                     buf_texts = [sub_buf]
                     emit_chunk()
-                    # Overlap tail
                     overlap_tail = sub_buf[-chunk_overlap_chars:] if chunk_overlap_chars > 0 else ""
-                    sub_start = buf_end - len(overlap_tail)
+                    sub_start = max(sub_start, buf_end - len(overlap_tail))
                     sub_buf = f"{overlap_tail} {sent}".strip()
             if sub_buf:
                 buf_page = page
                 buf_section = section
                 buf_start = sub_start
-                buf_end = b_end
+                buf_end = max(sub_start + len(sub_buf), b_end)
                 buf_texts = [sub_buf]
                 emit_chunk()
                 buf_texts = []
             continue
 
         current_len = sum(len(t) for t in buf_texts) + (2 * max(0, len(buf_texts) - 1))
-        if buf_texts and (current_len + len(b_text) + 2 > chunk_size_chars):
+        boundary_changed = bool(buf_texts) and (page != buf_page or section != buf_section)
+        if buf_texts and (boundary_changed or current_len + len(b_text) + 2 > chunk_size_chars):
             emit_chunk()
-            # Carry overlap if within the same section
-            if chunk_overlap_chars > 0 and buf_section == section and buf_texts:
+            # Carry overlap only within the exact same page and section
+            if chunk_overlap_chars > 0 and not boundary_changed and buf_texts:
                 last_block = buf_texts[-1]
                 overlap_str = last_block[-chunk_overlap_chars:].strip()
                 buf_texts = [overlap_str, b_text] if overlap_str else [b_text]

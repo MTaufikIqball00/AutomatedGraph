@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from typing import Dict, List, Optional, Tuple
 
 from fastapi import Cookie, Header, HTTPException, Request, status
@@ -40,7 +41,14 @@ PROMPT_INJECTION_PATTERNS = [
 ]
 
 FORBIDDEN_CYPHER_PATTERNS = [
-    re.compile(r"\b(DETACH\s+DELETE|DELETE|REMOVE|DROP|CREATE|MERGE|SET|CALL|LOAD\s+CSV|APOC|DBMS)\b", re.IGNORECASE),
+    re.compile(r"\b(DETACH\s+DELETE|LOAD\s+CSV|APOC|DBMS)\b", re.IGNORECASE),
+    re.compile(r"\bMATCH\s*\([^)]*\).*?\b(DETACH|DELETE|REMOVE|CREATE|MERGE|SET|RETURN)\b", re.IGNORECASE),
+    re.compile(r"\bDROP\s+(INDEX|CONSTRAINT|DATABASE|GRAPH|TABLE)\b", re.IGNORECASE),
+    re.compile(r"\bCALL\s+(db|apoc|dbms)\b", re.IGNORECASE),
+    re.compile(r"\b(CREATE|MERGE)\s*\(", re.IGNORECASE),
+    re.compile(r"\bDELETE\s+[A-Za-z_][A-Za-z0-9_]{0,16}\s*(?:,|\b(?:RETURN|WITH)\b|;|$)", re.IGNORECASE),
+    re.compile(r"\bREMOVE\s+[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_]", re.IGNORECASE),
+    re.compile(r"\bSET\s+[A-Za-z_][A-Za-z0-9_]*\.", re.IGNORECASE),
     re.compile(r"[;{}]"),
     re.compile(r"//|/\*|\*/"),
 ]
@@ -53,16 +61,21 @@ def _sync_api_key_principal_with_db(base_principal: Principal) -> Principal:
     If an API-key principal corresponds to a database user record in `users`,
     enforce the database user's current `is_active`, `role`, and `allowed_doc_ids` state.
     """
-    with get_db_connection() as conn:
-        row = conn.execute(
-            """
-            SELECT user_id, tenant_id, username, email, full_name,
-                   role, is_active, allowed_doc_ids_json
-            FROM users
-            WHERE user_id = ?
-            """,
-            (base_principal.user_id,),
-        ).fetchone()
+    query = """
+        SELECT user_id, tenant_id, username, email, full_name,
+               role, is_active, allowed_doc_ids_json
+        FROM users
+        WHERE user_id = ?
+    """
+    try:
+        with get_db_connection() as conn:
+            row = conn.execute(query, (base_principal.user_id,)).fetchone()
+    except sqlite3.OperationalError:
+        from backend.database import init_db
+
+        init_db()
+        with get_db_connection() as conn:
+            row = conn.execute(query, (base_principal.user_id,)).fetchone()
     if not row:
         return base_principal
     if int(row["is_active"]) == 0:
@@ -191,9 +204,11 @@ class CypherGuard:
     def validate_label(cls, label: str) -> str:
         """Ensure a node label is in the strict allowlist."""
         cleaned = label.strip().upper()
-        if cleaned not in cls.ALLOWED_LABELS and label not in cls.ALLOWED_LABELS:
-            raise ValueError(f"Disallowed or unsafe node label: '{label}'")
-        return label
+        if cleaned in cls.ALLOWED_LABELS:
+            return cleaned
+        if label.strip() in cls.ALLOWED_LABELS:
+            return label.strip()
+        raise ValueError(f"Disallowed or unsafe node label: '{label}'")
 
     @classmethod
     def validate_relationship_type(cls, rel_type: str) -> str:
@@ -315,7 +330,7 @@ def validate_upload_file(filename: str, content_type: Optional[str], raw_bytes: 
 
     if len(raw_bytes) > settings.max_upload_size_bytes:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"File size ({len(raw_bytes)} bytes) exceeds limit ({settings.max_upload_size_bytes} bytes).",
         )
 
