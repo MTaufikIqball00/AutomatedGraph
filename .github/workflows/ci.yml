@@ -71,3 +71,24 @@ jobs:
           except RuntimeError as exc:
               print('Verified fail-closed production security check:', exc)
           "
+      - name: Verify APP_ENV=production fails closed when REQUIRE_AUTH=false
+        env:
+          APP_ENV: production
+          SESSION_SECRET: "ci-production-valid-secret-minimum-32-chars-ok"
+          REQUIRE_AUTH: "false"
+        run: |
+          python -c "
+          import sys
+          from backend.config import AppSettings
+          s = AppSettings(
+              APP_ENV='production',
+              SESSION_SECRET='ci-production-valid-secret-minimum-32-chars-ok',
+              REQUIRE_AUTH=False,
+          )
+          try:
+              s.validate_production_security()
+              print('ERROR: Production mode allowed REQUIRE_AUTH=false!')
+              sys.exit(1)
+          except RuntimeError as exc:
+              print('Verified fail-closed REQUIRE_AUTH=false check:', exc)
+          "
