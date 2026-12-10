@@ -320,6 +320,7 @@
               <option value="PERSON">PERSON</option>
               <option value="TECHNOLOGY">TECHNOLOGY</option>
               <option value="DATE">DATE</option>
+              <option value="CONCEPT">CONCEPT</option>
             </select>
           </div>
           <div>
@@ -356,15 +357,26 @@
               <input type="checkbox" id="graph-show-edge-labels" class="rounded border-slate-300 text-brand-600 focus:ring-brand-500" />
               <span>Show All Edge Labels</span>
             </label>
+            <label class="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 font-medium">
+              <span>Focus Depth:</span>
+              <select id="graph-focus-depth" class="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 text-xs">
+                <option value="1" selected>1-Hop</option>
+                <option value="2">2-Hop</option>
+              </select>
+            </label>
           </div>
 
-          <div class="flex flex-wrap items-center gap-3 text-slate-600 dark:text-slate-400">
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-400">
             <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-blue-500"></span>Org</span>
             <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>System</span>
             <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span>Event</span>
             <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-amber-500"></span>Policy</span>
             <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-pink-500"></span>Metric</span>
             <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-purple-500"></span>Location</span>
+            <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-cyan-500"></span>Person</span>
+            <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-teal-500"></span>Tech</span>
+            <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-yellow-500"></span>Date</span>
+            <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-slate-500"></span>Concept</span>
           </div>
         </div>
       </div>
@@ -417,7 +429,9 @@
         <div class="lg:col-span-7 surface-card p-4 flex flex-col">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <span id="graph-stats-badge" class="badge-neutral font-mono">0 nodes • 0 edges</span>
-            <div class="flex items-center gap-1.5" role="group" aria-label="Graph viewport controls">
+            <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Graph viewport and export controls">
+              <button type="button" id="btn-export-graph-json" class="btn-outline btn-xs" title="Download visible subgraph as JSON">Export JSON</button>
+              <button type="button" id="btn-export-graph-md" class="btn-outline btn-xs" title="Download visible subgraph &amp; provenance as Markdown">Export MD</button>
               <button type="button" id="btn-zoom-in" class="btn-outline btn-xs" aria-label="Zoom in graph">+</button>
               <button type="button" id="btn-zoom-out" class="btn-outline btn-xs" aria-label="Zoom out graph">−</button>
               <button type="button" id="btn-zoom-reset" class="btn-outline btn-xs">Reset View</button>
@@ -550,7 +564,13 @@
         <div class="surface-card p-5 space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
             <h3 class="text-sm font-bold text-slate-900 dark:text-slate-100">Synthesized Evidence-Grounded Response</h3>
-            <div id="query-telemetry-badges" class="flex flex-wrap items-center gap-2"></div>
+            <div class="flex flex-wrap items-center gap-2">
+              <div id="query-telemetry-badges" class="flex flex-wrap items-center gap-2"></div>
+              <div class="flex items-center gap-1.5">
+                <button type="button" id="btn-export-qa-json" class="btn-outline btn-xs" title="Download QA result, citations, and graph paths as JSON">Export JSON</button>
+                <button type="button" id="btn-export-qa-md" class="btn-outline btn-xs" title="Download formatted QA report as Markdown">Export MD</button>
+              </div>
+            </div>
           </div>
 
           <div id="query-explanation" class="rounded-lg bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 px-3.5 py-2 text-xs text-emerald-900 dark:text-emerald-200 font-medium"></div>
@@ -807,6 +827,53 @@
           <div id="users-table-container"></div>
 
           <div id="users-pagination" class="flex items-center justify-between pt-2 text-xs text-slate-500 dark:text-slate-400"></div>
+        </div>
+
+        <!-- Tenant API Keys & Programmatic Access Card -->
+        <div class="surface-card p-5 space-y-4">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h3 class="text-sm font-bold text-slate-900 dark:text-slate-100">Tenant API Keys &amp; Programmatic Access</h3>
+              <p class="text-xs text-slate-500 dark:text-slate-400">
+                Issue SHA-256 hashed API keys (<code class="font-mono">agk_...</code>) for automated pipelines or scripts with strict RBAC and optional expiration. Secrets are shown once upon creation.
+              </p>
+            </div>
+          </div>
+
+          <form id="api-key-form" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+            <div class="lg:col-span-5">
+              <label for="api-key-name" class="form-label">Key Label</label>
+              <input type="text" id="api-key-name" required minlength="2" maxlength="80" placeholder="e.g., Nightly ETL Ingestor" class="form-input text-xs" />
+            </div>
+            <div class="lg:col-span-3">
+              <label for="api-key-role" class="form-label">Role Scope</label>
+              <select id="api-key-role" class="form-input text-xs">
+                <option value="analyst" selected>Analyst (Ingest + Query)</option>
+                <option value="viewer">Viewer (Read + Query Only)</option>
+                <option value="admin">Admin (Full Tenant Scope)</option>
+              </select>
+            </div>
+            <div class="lg:col-span-2">
+              <label for="api-key-expires-days" class="form-label">Expires (Days)</label>
+              <input type="number" id="api-key-expires-days" min="1" max="3650" placeholder="Never" class="form-input text-xs" />
+            </div>
+            <div class="lg:col-span-2">
+              <button type="submit" id="btn-create-api-key" class="btn-primary w-full text-xs py-2">Generate API Key</button>
+            </div>
+          </form>
+
+          <div id="api-key-secret-banner" class="hidden rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/50 p-3.5 text-xs space-y-2" role="status">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <strong class="text-emerald-900 dark:text-emerald-200">New API Key Issued — Copy It Now (Shown Once Only)</strong>
+              <button type="button" id="btn-dismiss-api-key-banner" class="btn-outline btn-xs">Dismiss</button>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <code id="api-key-plaintext" class="font-mono px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 text-slate-900 dark:text-slate-100 select-all break-all flex-1"></code>
+              <button type="button" id="btn-copy-api-key" class="btn-secondary btn-xs">Copy Key</button>
+            </div>
+          </div>
+
+          <div id="api-keys-table-container"></div>
         </div>
 
         <!-- Security & Administrative Audit Logs Card -->

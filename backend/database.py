@@ -228,6 +228,26 @@ CREATE TABLE IF NOT EXISTS tenant_runtime_settings (
     PRIMARY KEY (tenant_id, setting_key)
 );
 
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL CHECK (role IN ('admin', 'analyst', 'viewer')),
+    allowed_doc_ids_json TEXT NOT NULL DEFAULT '["*"]',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    last_used_at TEXT,
+    revoked_by TEXT,
+    revoked_at TEXT,
+    PRIMARY KEY (tenant_id, key_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
+
 CREATE TABLE IF NOT EXISTS communities (
     community_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,

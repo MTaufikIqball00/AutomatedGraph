@@ -300,6 +300,15 @@ class QueryResponse(BaseModel):
     retrieval_explanation: str
     latency_ms: float
     metrics: Dict[str, Any] = Field(default_factory=dict)
+    citation_verification: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ApiKeyCreateRequest(BaseModel):
+    """Payload to issue a tenant-scoped dynamic API key (secret returned once)."""
+    name: str = Field(..., min_length=2, max_length=80)
+    role: Literal["admin", "analyst", "viewer"] = "analyst"
+    allowed_doc_ids: Optional[List[str]] = None
+    expires_days: Optional[int] = Field(default=None, ge=1, le=3650)
 
 
 class ConfigUpdateRequest(BaseModel):
