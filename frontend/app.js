@@ -170,10 +170,15 @@ function resetWorkspaceState() {
   const qIn = document.getElementById("query-input");
   if (qIn) qIn.value = "";
 
-  ["documents-table-container", "uncertain-matches-container", "users-table-container", "api-keys-table-container", "audit-logs-container", "jobs-table-container", "logs-table-container"].forEach((id) => {
+  ["documents-table-container", "uncertain-matches-container", "users-table-container", "api-keys-table-container", "audit-logs-container", "jobs-table-container", "logs-table-container", "query-history-list"].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.innerHTML = "";
   });
+  const qAlerts = document.getElementById("query-alerts-box");
+  if (qAlerts) {
+    qAlerts.classList.add("hidden");
+    qAlerts.innerHTML = "";
+  }
   const cfgPre = document.getElementById("sanitized-config-json");
   if (cfgPre) cfgPre.textContent = "{}";
   const pathBox = document.getElementById("path-result-box");
@@ -187,7 +192,7 @@ function resetWorkspaceState() {
     graphRenderer.clearHighlightedPath();
     graphRenderer.render([], []);
   }
-  ["doc-acl-modal", "user-form-modal", "user-confirm-modal", "uncertain-merge-modal", "change-password-modal", "chunks-modal", "confirm-modal"].forEach((id) => {
+  ["doc-acl-modal", "doc-entities-modal", "user-form-modal", "user-confirm-modal", "uncertain-merge-modal", "change-password-modal", "chunks-modal", "confirm-modal", "cmd-palette-modal"].forEach((id) => {
     document.getElementById(id)?.classList.add("hidden");
   });
 }
@@ -418,9 +423,10 @@ async function loadOverview() {
   kpiGrid.innerHTML = renderLoadingSkeleton(6);
 
   try {
-    const [data, comms] = await Promise.all([
+    const [data, comms, analytics] = await Promise.all([
       apiFetch("/api/overview"),
       apiFetch("/api/graph/communities"),
+      apiFetch("/api/graph/analytics").catch(() => null),
     ]);
 
     const kpis = [
@@ -471,7 +477,7 @@ async function loadOverview() {
     kpiGrid.innerHTML = kpis
       .map(
         (k) => `
-      <div class="surface-card p-4 flex flex-col justify-between ${k.border} shadow-xs">
+      <div class="kpi-card flex flex-col justify-between ${k.border}">
         <div class="flex items-center justify-between">
           <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">${escapeHtml(k.label)}</span>
           <span aria-hidden="true">${k.icon}</span>
@@ -481,6 +487,58 @@ async function loadOverview() {
       </div>`
       )
       .join("");
+
+    // Graph Topology Health & Centrality Hubs
+    const topoGrid = document.getElementById("topology-metrics-grid");
+    const hubsBox = document.getElementById("top-hubs-list");
+    if (topoGrid && hubsBox && analytics) {
+      const explicitPct = Math.round((analytics.explicit_ratio || 0) * 100);
+      topoGrid.innerHTML = `
+        <div class="surface-subcard">
+          <span class="text-[11px] text-slate-500 block">Graph Density</span>
+          <strong class="text-base font-bold font-mono text-slate-900 dark:text-slate-100">${Number(analytics.density || 0).toFixed(3)}</strong>
+          <span class="text-[10px] text-slate-500 block">Avg deg: ${analytics.avg_degree ?? 0}</span>
+        </div>
+        <div class="surface-subcard">
+          <span class="text-[11px] text-slate-500 block">Connected Components</span>
+          <strong class="text-base font-bold font-mono text-slate-900 dark:text-slate-100">${analytics.connected_components ?? 0}</strong>
+          <span class="text-[10px] text-slate-500 block">${analytics.isolated_nodes_count ?? 0} isolated node(s)</span>
+        </div>
+        <div class="surface-subcard col-span-2">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-[11px] text-slate-500">Explicit vs. Inferred Edge Ratio</span>
+            <strong class="font-mono text-xs text-emerald-600 dark:text-emerald-400">${explicitPct}% explicit</strong>
+          </div>
+          <div class="eval-bar-track">
+            <div class="eval-bar-fill bg-emerald-500" style="width:${explicitPct}%"></div>
+          </div>
+          <div class="flex items-center justify-between mt-1 text-[10px] text-slate-500">
+            <span>${analytics.explicit_edge_count ?? 0} explicit claims</span>
+            <span>${analytics.inferred_edge_count ?? 0} model-inferred</span>
+          </div>
+        </div>
+      `;
+
+      const hubs = analytics.top_hubs || [];
+      hubsBox.innerHTML = hubs.length
+        ? hubs
+            .slice(0, 6)
+            .map(
+              (h) => `
+          <button type="button" data-jump-entity="${escapeHtml(h.canonical_name)}" class="surface-subcard text-left hover:border-brand-400 dark:hover:border-brand-600 transition-colors space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-xs text-slate-900 dark:text-slate-100 truncate">${escapeHtml(h.canonical_name)}</span>
+              <span class="badge-brand font-mono text-[10px] shrink-0">deg ${h.degree}</span>
+            </div>
+            <div class="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+              ${renderEntityTypeBadge(h.entity_type)}
+              <span class="font-mono">cent ${(Number(h.degree_centrality || 0) * 100).toFixed(1)}%</span>
+            </div>
+          </button>`
+            )
+            .join("")
+        : `<div class="col-span-2 text-xs text-slate-500 py-6 text-center">Ingest documents to compute centrality hubs and bridge entities.</div>`;
+    }
 
     // Entity distribution bars
     const maxEnt = Math.max(1, ...data.knowledge_graph.entity_types.map((x) => x.count));
@@ -666,6 +724,14 @@ function renderFilteredDocuments() {
                   <button type="button" class="btn-outline btn-xs" data-action="inspect-chunks" data-doc-id="${escapeHtml(d.doc_id)}" data-filename="${escapeHtml(d.filename)}">
                     Chunks
                   </button>
+                  <button type="button" class="btn-outline btn-xs" data-action="inspect-entities" data-doc-id="${escapeHtml(d.doc_id)}" data-filename="${escapeHtml(d.filename)}">
+                    Entities
+                  </button>
+                  <button type="button" class="btn-outline btn-xs" data-action="reindex-doc" data-doc-id="${escapeHtml(d.doc_id)}" data-filename="${escapeHtml(d.filename)}" ${
+                !canEditAcl ? "disabled title='Only Admin or document owner can re-index'" : ""
+              }>
+                    Re-index
+                  </button>
                   <button type="button" class="btn-outline btn-xs" data-action="manage-acl" data-doc-id="${escapeHtml(d.doc_id)}" ${
                 !canEditAcl ? "disabled title='Only Admin or document owner can modify ACL'" : ""
               }>
@@ -764,6 +830,75 @@ async function openChunkInspector(docId, filename) {
       : renderEmptyState({ title: "No Chunks Found", description: "This document has no indexed chunks." });
   } catch (err) {
     list.innerHTML = renderErrorState(err.message);
+  }
+}
+
+async function openDocEntitiesModal(docId, filename) {
+  const modal = document.getElementById("doc-entities-modal");
+  const title = document.getElementById("doc-entities-title");
+  const box = document.getElementById("doc-entities-content");
+  if (!modal || !title || !box) return;
+
+  modal.classList.remove("hidden");
+  title.textContent = `Extracted Entities — ${filename}`;
+  box.innerHTML = renderLoadingSkeleton(3);
+
+  try {
+    const entities = await apiFetch(`/api/documents/${encodeURIComponent(docId)}/entities`);
+    title.textContent = `Extracted Entities — ${filename} (${entities.length})`;
+    box.innerHTML = entities.length
+      ? entities
+          .map(
+            (ent) => `
+        <div class="surface-subcard flex flex-wrap items-center justify-between gap-2">
+          <div class="space-y-1 min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              ${renderEntityTypeBadge(ent.entity_type)}
+              <strong class="text-slate-900 dark:text-slate-100">${escapeHtml(ent.canonical_name)}</strong>
+              <span class="badge-neutral font-mono text-[10px]">${ent.mention_count} mention(s)</span>
+            </div>
+            ${
+              ent.aliases && ent.aliases.length
+                ? `<div class="text-[11px] text-slate-500">Aliases: ${escapeHtml(ent.aliases.join(", "))}</div>`
+                : ""
+            }
+          </div>
+          <button type="button" class="btn-outline btn-xs shrink-0" data-jump-entity="${escapeHtml(ent.canonical_name)}">
+            Inspect in Graph →
+          </button>
+        </div>`
+          )
+          .join("")
+      : renderEmptyState({
+          title: "No Entities Extracted",
+          description: "This document currently has no canonical knowledge graph entities.",
+        });
+  } catch (err) {
+    box.innerHTML = renderErrorState(err.message);
+  }
+}
+
+async function triggerDocumentReindex(docId, filename, btnEl = null) {
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Re-indexing...";
+  }
+  try {
+    const res = await apiFetch(`/api/documents/${encodeURIComponent(docId)}/reindex`, {
+      method: "POST",
+    });
+    showBanner(
+      `Re-indexed '${filename}': ${res.chunk_count} chunks, ${res.entity_count} entities, ${res.relationship_count} edges.`,
+      "success"
+    );
+    await loadDocuments();
+  } catch (err) {
+    showBanner(`Re-index failed: ${err.message}`, "error");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Re-index";
+    }
   }
 }
 
@@ -1188,6 +1323,14 @@ function renderNodeInspector(node) {
         ${node.aliases.length ? escapeHtml(node.aliases.join(", ")) : "None"}
       </p>
       <p class="text-xs text-slate-600 dark:text-slate-400">${escapeHtml(node.description)}</p>
+      <div class="flex flex-wrap items-center gap-2 pt-1.5 border-t border-slate-200/70 dark:border-slate-800">
+        <button type="button" class="btn-outline btn-xs" data-set-path-src="${escapeHtml(node.entity_id)}" data-entity-label="${escapeHtml(node.canonical_name)}">
+          Set as Path Source
+        </button>
+        <button type="button" class="btn-outline btn-xs" data-set-path-tgt="${escapeHtml(node.entity_id)}" data-entity-label="${escapeHtml(node.canonical_name)}">
+          Set as Path Target
+        </button>
+      </div>
     </div>
 
     <div class="space-y-2">
@@ -1269,6 +1412,188 @@ function renderEdgeInspector(edge) {
 // TAB 4: QUERY & CITATION WORKSPACE
 // ============================================================================
 
+function renderQueryResponse(res, isReplay = false) {
+  state.lastQueryResult = res;
+  const cv = res.citation_verification || {};
+  const cvRefs = Array.isArray(cv.cited_references) ? cv.cited_references : [];
+  const cvVerified = Array.isArray(cv.verified_citations) ? cv.verified_citations : [];
+  const cvUnverified = Array.isArray(cv.unverified_citations) ? cv.unverified_citations : [];
+  const cvBadge = cvRefs.length
+    ? `<span class="${cvUnverified.length ? "badge-warning" : "badge-success"} font-mono" title="Live answer reference grounding check">Refs: ${cvVerified.length}/${cvRefs.length} verified</span>`
+    : "";
+  const replayBadge = isReplay
+    ? `<span class="badge-purple font-mono">Replayed Snapshot</span>`
+    : "";
+
+  document.getElementById("query-result-container").classList.remove("hidden");
+  document.getElementById("query-telemetry-badges").innerHTML = `
+    ${replayBadge}
+    <span class="badge-brand font-mono">Routed: ${escapeHtml(res.routed_strategy)}</span>
+    ${renderStatusBadge(res.abstained ? "Abstained" : "Grounded")}
+    ${cvBadge}
+    <span class="badge-neutral font-mono">${res.latency_ms} ms</span>
+  `;
+  document.getElementById("query-explanation").textContent = res.retrieval_explanation;
+
+  const alertsBox = document.getElementById("query-alerts-box");
+  if (alertsBox) {
+    const alertBlocks = [];
+    if (Array.isArray(res.contradictions_detected) && res.contradictions_detected.length) {
+      alertBlocks.push(`
+        <div class="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+          <strong class="font-bold block">Contradictory Evidence Detected (${res.contradictions_detected.length})</strong>
+          ${res.contradictions_detected.map((c) => `<div>• ${escapeHtml(c)}</div>`).join("")}
+        </div>`);
+    }
+    if (Array.isArray(res.prompt_injection_warnings) && res.prompt_injection_warnings.length) {
+      alertBlocks.push(`
+        <div class="rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50/90 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-900 dark:text-rose-200 space-y-1">
+          <strong class="font-bold block">Prompt Injection Neutralized (${res.prompt_injection_warnings.length})</strong>
+          ${res.prompt_injection_warnings.map((w) => `<div>• ${escapeHtml(w)}</div>`).join("")}
+        </div>`);
+    }
+    alertsBox.innerHTML = alertBlocks.join("");
+    alertsBox.classList.toggle("hidden", !alertBlocks.length);
+  }
+
+  document.getElementById("query-answer-box").innerHTML = renderStructuredGroundedAnswer(
+    res.answer,
+    res.abstained
+  );
+
+  const pathsList = document.getElementById("query-paths-list");
+  pathsList.innerHTML = (res.graph_paths || []).length
+    ? res.graph_paths
+        .map(
+          (p) => `
+        <div class="surface-subcard space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <code class="badge-brand font-mono">${escapeHtml(p.path_id)}</code>
+            <span class="${p.has_inferred_edge ? "badge-purple" : "badge-success"}">
+              ${p.has_inferred_edge ? "Contains Inferred Edge" : "Explicitly Stated Path"} • Conf: ${p.min_confidence}
+            </span>
+          </div>
+          <div class="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100 overflow-x-auto">
+            ${escapeHtml(p.path_text)}
+          </div>
+          <div class="text-[11px] text-slate-500">
+            Source Docs: ${p.source_doc_ids.map((d) => `<code>${escapeHtml(d)}</code>`).join(", ")}
+          </div>
+        </div>`
+        )
+        .join("")
+    : renderEmptyState({
+        title: "No Knowledge Graph Paths Used",
+        description:
+          res.routed_strategy === "vector_only"
+            ? "Baseline vector_only strategy intentionally bypasses knowledge graph traversal."
+            : "No matching entity paths were found within the configured hop limit.",
+      });
+
+  const citList = document.getElementById("query-citations-list");
+  citList.innerHTML = (res.citations || []).length
+    ? res.citations
+        .map(
+          (c) => `
+        <div class="surface-subcard space-y-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <strong class="text-xs font-bold text-slate-900 dark:text-slate-100">
+              [${escapeHtml(c.citation_id)}] ${escapeHtml(c.filename)} (p.${c.page_number} • §${escapeHtml(c.section_title)})
+            </strong>
+            <span class="badge-neutral font-mono">${escapeHtml(c.retrieval_source)} • ${c.relevance_score}</span>
+          </div>
+          <p class="text-xs text-slate-600 dark:text-slate-300 italic leading-relaxed">"${escapeHtml(c.evidence_quote)}"</p>
+          <div class="text-[11px] font-mono text-slate-500">Chunk ID: ${escapeHtml(c.chunk_id)}</div>
+        </div>`
+        )
+        .join("")
+    : renderEmptyState({
+        title: "No Supporting Text Chunks",
+        description: "No chunks met the relevance threshold in your tenant scope.",
+      });
+}
+
+async function loadQueryWorkspaceContext() {
+  await Promise.all([loadQueryDocScopeOptions(), loadQueryHistory()]);
+}
+
+async function loadQueryDocScopeOptions() {
+  const box = document.getElementById("query-doc-checkboxes");
+  const summaryEl = document.getElementById("query-scope-summary");
+  if (!box) return;
+  try {
+    const docs = await apiFetch("/api/documents");
+    state.documentsCache = docs;
+    if (!docs.length) {
+      box.innerHTML = `<span class="text-slate-500">No authorized documents indexed yet.</span>`;
+      if (summaryEl) summaryEl.textContent = "No Docs";
+      return;
+    }
+    box.innerHTML = docs
+      .map(
+        (d) => `
+      <label class="inline-flex items-center gap-2 p-1.5 rounded hover:bg-slate-100 dark:hover:bg-slate-900 cursor-pointer truncate">
+        <input type="checkbox" class="query-scope-doc-cb rounded border-slate-300 text-brand-600 focus:ring-brand-500" value="${escapeHtml(d.doc_id)}" />
+        <span class="truncate" title="${escapeHtml(d.filename)}">${escapeHtml(d.filename)}</span>
+      </label>`
+      )
+      .join("");
+    if (summaryEl) summaryEl.textContent = `All Authorized Docs (${docs.length})`;
+  } catch (_) {}
+}
+
+async function loadQueryHistory() {
+  const box = document.getElementById("query-history-list");
+  if (!box) return;
+  try {
+    const rows = await apiFetch("/api/query/history?limit=15");
+    if (!rows.length) {
+      box.innerHTML = renderEmptyState({
+        title: "No Saved Queries Yet",
+        description: "Run an analytical query above; grounded snapshots will appear here for instant replay.",
+      });
+      return;
+    }
+    box.innerHTML = rows
+      .map(
+        (h) => `
+      <div class="surface-subcard flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0 flex-1 space-y-0.5">
+          <div class="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate" title="${escapeHtml(h.question)}">
+            ${escapeHtml(h.question)}
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 font-mono">
+            <span class="badge-brand text-[10px]">${escapeHtml(h.routed_strategy)}</span>
+            <span>${h.citation_count} cit • ${h.graph_path_count} paths • ${h.latency_ms} ms</span>
+            <span>${formatTimestamp(h.created_at)}</span>
+          </div>
+        </div>
+        <button type="button" class="btn-outline btn-xs shrink-0" data-replay-query-id="${escapeHtml(h.query_id)}" ${
+          !h.has_snapshot ? "disabled title='Legacy query without saved snapshot'" : ""
+        }>
+          ${h.has_snapshot ? "Replay" : "No Snapshot"}
+        </button>
+      </div>`
+      )
+      .join("");
+  } catch (err) {
+    box.innerHTML = renderErrorState(err.message);
+  }
+}
+
+async function replaySavedQuery(queryId) {
+  try {
+    const snapshot = await apiFetch(`/api/query/history/${encodeURIComponent(queryId)}`);
+    const qInput = document.getElementById("query-input");
+    if (qInput && snapshot.question) qInput.value = snapshot.question;
+    renderQueryResponse(snapshot, true);
+    document.getElementById("query-result-container")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    showBanner(`Replayed saved grounded response (${queryId}).`, "info");
+  } catch (err) {
+    showBanner(`Cannot replay query: ${err.message}`, "error");
+  }
+}
+
 async function runQuery(e) {
   e.preventDefault();
   const question = document.getElementById("query-input").value.trim();
@@ -1277,95 +1602,32 @@ async function runQuery(e) {
   const strategy = document.getElementById("query-strategy").value;
   const maxHops = parseInt(document.getElementById("query-hops").value, 10);
   const includeInferred = document.getElementById("query-inferred").checked;
+  const selectedDocIds = Array.from(document.querySelectorAll(".query-scope-doc-cb:checked")).map(
+    (cb) => cb.value
+  );
   const btn = document.getElementById("btn-run-query");
 
   btn.disabled = true;
   btn.textContent = "Synthesizing Grounded Response...";
 
   try {
+    const bodyPayload = {
+      question,
+      strategy,
+      max_hops: maxHops,
+      include_inferred: includeInferred,
+      top_k_chunks: 6,
+    };
+    if (selectedDocIds.length > 0) {
+      bodyPayload.doc_ids = selectedDocIds;
+    }
     const res = await apiFetch("/api/query", {
       method: "POST",
-      body: JSON.stringify({
-        question,
-        strategy,
-        max_hops: maxHops,
-        include_inferred: includeInferred,
-        top_k_chunks: 6,
-      }),
+      body: JSON.stringify(bodyPayload),
     });
 
-    state.lastQueryResult = res;
-    const cv = res.citation_verification || {};
-    const cvRefs = Array.isArray(cv.cited_references) ? cv.cited_references : [];
-    const cvVerified = Array.isArray(cv.verified_citations) ? cv.verified_citations : [];
-    const cvUnverified = Array.isArray(cv.unverified_citations) ? cv.unverified_citations : [];
-    const cvBadge = cvRefs.length
-      ? `<span class="${cvUnverified.length ? "badge-warning" : "badge-success"} font-mono" title="Live answer reference grounding check">Refs: ${cvVerified.length}/${cvRefs.length} verified</span>`
-      : "";
-
-    document.getElementById("query-result-container").classList.remove("hidden");
-    document.getElementById("query-telemetry-badges").innerHTML = `
-      <span class="badge-brand font-mono">Routed: ${escapeHtml(res.routed_strategy)}</span>
-      ${renderStatusBadge(res.abstained ? "Abstained" : "Grounded")}
-      ${cvBadge}
-      <span class="badge-neutral font-mono">${res.latency_ms} ms</span>
-    `;
-    document.getElementById("query-explanation").textContent = res.retrieval_explanation;
-    document.getElementById("query-answer-box").innerHTML = renderStructuredGroundedAnswer(
-      res.answer,
-      res.abstained
-    );
-
-    const pathsList = document.getElementById("query-paths-list");
-    pathsList.innerHTML = res.graph_paths.length
-      ? res.graph_paths
-          .map(
-            (p) => `
-          <div class="surface-subcard space-y-2">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <code class="badge-brand font-mono">${escapeHtml(p.path_id)}</code>
-              <span class="${p.has_inferred_edge ? "badge-purple" : "badge-success"}">
-                ${p.has_inferred_edge ? "Contains Inferred Edge" : "Explicitly Stated Path"} • Conf: ${p.min_confidence}
-              </span>
-            </div>
-            <div class="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100 overflow-x-auto">
-              ${escapeHtml(p.path_text)}
-            </div>
-            <div class="text-[11px] text-slate-500">
-              Source Docs: ${p.source_doc_ids.map((d) => `<code>${escapeHtml(d)}</code>`).join(", ")}
-            </div>
-          </div>`
-          )
-          .join("")
-      : renderEmptyState({
-          title: "No Knowledge Graph Paths Used",
-          description:
-            res.routed_strategy === "vector_only"
-              ? "Baseline vector_only strategy intentionally bypasses knowledge graph traversal."
-              : "No matching entity paths were found within the configured hop limit.",
-        });
-
-    const citList = document.getElementById("query-citations-list");
-    citList.innerHTML = res.citations.length
-      ? res.citations
-          .map(
-            (c) => `
-          <div class="surface-subcard space-y-1.5">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <strong class="text-xs font-bold text-slate-900 dark:text-slate-100">
-                [${escapeHtml(c.citation_id)}] ${escapeHtml(c.filename)} (p.${c.page_number} • §${escapeHtml(c.section_title)})
-              </strong>
-              <span class="badge-neutral font-mono">${escapeHtml(c.retrieval_source)} • ${c.relevance_score}</span>
-            </div>
-            <p class="text-xs text-slate-600 dark:text-slate-300 italic leading-relaxed">"${escapeHtml(c.evidence_quote)}"</p>
-            <div class="text-[11px] font-mono text-slate-500">Chunk ID: ${escapeHtml(c.chunk_id)}</div>
-          </div>`
-          )
-          .join("")
-      : renderEmptyState({
-          title: "No Supporting Text Chunks",
-          description: "No chunks met the relevance threshold in your tenant scope.",
-        });
+    renderQueryResponse(res, false);
+    loadQueryHistory();
   } catch (err) {
     showBanner(`Query execution failed: ${err.message}`, "error");
   } finally {
@@ -1388,117 +1650,186 @@ function renderInitialEvaluationState() {
   });
 }
 
-async function runEvaluationSuite() {
-  const btn = document.getElementById("btn-run-eval");
+function renderEvaluationReport(res) {
   const container = document.getElementById("eval-results-container");
-  btn.disabled = true;
-  btn.textContent = "Running 6-Question Benchmark...";
+  if (!container) return;
+  container.dataset.loaded = "true";
+  const v = res.vector_only_summary;
+  const g = res.hybrid_graphrag_summary;
+  const deltas = res.summary_deltas || {
+    fact_recall_delta: g.avg_fact_recall - v.avg_fact_recall,
+    citation_accuracy_delta: g.avg_citation_accuracy - v.avg_citation_accuracy,
+    multi_doc_coverage_delta: g.avg_multi_doc_coverage - v.avg_multi_doc_coverage,
+  };
+  const fmtDelta = (val) => {
+    const pct = (Number(val || 0) * 100).toFixed(1);
+    const sign = Number(val || 0) >= 0 ? "+" : "";
+    const cls = Number(val || 0) >= 0 ? "badge-success" : "badge-warning";
+    return `<span class="${cls} font-mono text-[10px]">${sign}${pct}%</span>`;
+  };
+  const barMetrics = [
+    { label: "Avg Fact Recall", vec: v.avg_fact_recall, hyb: g.avg_fact_recall, delta: deltas.fact_recall_delta },
+    { label: "Citation Accuracy", vec: v.avg_citation_accuracy, hyb: g.avg_citation_accuracy, delta: deltas.citation_accuracy_delta },
+    { label: "Multi-Doc Coverage", vec: v.avg_multi_doc_coverage, hyb: g.avg_multi_doc_coverage, delta: deltas.multi_doc_coverage_delta },
+  ];
+
+  container.innerHTML = `
+    <div class="space-y-6 mt-2">
+      <div class="rounded-xl border border-brand-200 dark:border-brand-800/80 bg-brand-50/70 dark:bg-brand-950/40 p-4 text-xs sm:text-sm text-brand-950 dark:text-brand-200 leading-relaxed">
+        <strong class="font-bold block mb-1">Verified Trade-off Summary (${escapeHtml(res.dataset_label)})</strong>
+        ${escapeHtml(res.tradeoff_analysis)}
+      </div>
+
+      <div class="surface-subcard space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h4 class="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">Visual Side-by-Side Comparison</h4>
+          <div class="flex items-center gap-3 text-[11px] text-slate-500">
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-slate-400"></span>Vector-Only</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>Hybrid GraphRAG</span>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          ${barMetrics
+            .map((m) => {
+              const vPct = Math.round((m.vec || 0) * 100);
+              const gPct = Math.round((m.hyb || 0) * 100);
+              return `
+            <div class="space-y-1.5 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-slate-800 dark:text-slate-200">${escapeHtml(m.label)}</span>
+                ${fmtDelta(m.delta)}
+              </div>
+              <div class="space-y-1">
+                <div class="flex items-center gap-2">
+                  <div class="eval-bar-track flex-1"><div class="eval-bar-fill bg-slate-400" style="width:${vPct}%"></div></div>
+                  <span class="font-mono text-[10px] w-9 text-right">${vPct}%</span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <div class="eval-bar-track flex-1"><div class="eval-bar-fill bg-emerald-500" style="width:${gPct}%"></div></div>
+                  <span class="font-mono text-[10px] font-bold text-emerald-600 dark:text-emerald-400 w-9 text-right">${gPct}%</span>
+                </div>
+              </div>
+            </div>`;
+            })
+            .join("")}
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="surface-subcard space-y-2.5">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-bold text-slate-900 dark:text-slate-100">Baseline: Conventional Vector-Only RAG</h4>
+            <span class="badge-neutral">vector_only</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2 text-xs">
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Avg Fact Recall</span>
+              <strong class="text-lg font-bold">${(v.avg_fact_recall * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Citation Accuracy</span>
+              <strong class="text-lg font-bold">${(v.avg_citation_accuracy * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Multi-Doc Coverage</span>
+              <strong class="text-lg font-bold">${(v.avg_multi_doc_coverage * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Avg Query Latency</span>
+              <strong class="text-lg font-bold">${v.avg_latency_ms} ms</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="surface-subcard space-y-2.5 border-brand-300 dark:border-brand-800">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-bold text-slate-900 dark:text-slate-100">Automated Hybrid GraphRAG</h4>
+            <span class="badge-brand">hybrid (Vector+BM25+KG+Comm)</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2 text-xs">
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Avg Fact Recall</span>
+              <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_fact_recall * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Citation Accuracy</span>
+              <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_citation_accuracy * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Multi-Doc Coverage</span>
+              <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_multi_doc_coverage * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Avg Query Latency</span>
+              <strong class="text-lg font-bold">${g.avg_latency_ms} ms</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Question ID &amp; Category</th>
+              <th>Benchmark Question</th>
+              <th>Vector-Only Recall</th>
+              <th>Hybrid GraphRAG Recall</th>
+              <th>KG Paths</th>
+              <th>Latency (Vec / KG)</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${res.comparisons
+              .map(
+                (c) => `
+              <tr>
+                <td>
+                  <code class="font-mono text-xs font-semibold">${escapeHtml(c.question_id)}</code>
+                  <div class="mt-1"><span class="badge-neutral">${escapeHtml(c.category)}</span></div>
+                </td>
+                <td class="text-xs max-w-md">${escapeHtml(c.question)}</td>
+                <td class="font-mono">${(c.vector_only.fact_recall * 100).toFixed(0)}%</td>
+                <td class="font-mono font-bold text-emerald-600 dark:text-emerald-400">${(c.hybrid_graphrag.fact_recall * 100).toFixed(0)}%</td>
+                <td class="font-mono text-xs">${c.hybrid_graphrag.graph_path_count} paths</td>
+                <td class="font-mono text-xs whitespace-nowrap">${c.vector_only.latency_ms} ms / ${c.hybrid_graphrag.latency_ms} ms</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+async function runEvaluationSuite(customPayload = null) {
+  const btn = document.getElementById("btn-run-eval");
+  const customBtn = document.getElementById("btn-run-custom-eval");
+  const container = document.getElementById("eval-results-container");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Running Benchmark...";
+  }
+  if (customBtn) customBtn.disabled = true;
   container.innerHTML = renderLoadingSkeleton(4);
 
   try {
-    const res = await apiFetch("/api/evaluation/run", { method: "POST" });
-    container.dataset.loaded = "true";
-    const v = res.vector_only_summary;
-    const g = res.hybrid_graphrag_summary;
-
-    container.innerHTML = `
-      <div class="space-y-6 mt-2">
-        <div class="rounded-xl border border-brand-200 dark:border-brand-800/80 bg-brand-50/70 dark:bg-brand-950/40 p-4 text-xs sm:text-sm text-brand-950 dark:text-brand-200 leading-relaxed">
-          <strong class="font-bold block mb-1">Verified Trade-off Summary (${escapeHtml(res.dataset_label)})</strong>
-          ${escapeHtml(res.tradeoff_analysis)}
-        </div>
-
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div class="surface-subcard space-y-2.5">
-            <div class="flex items-center justify-between">
-              <h4 class="text-sm font-bold text-slate-900 dark:text-slate-100">Baseline: Conventional Vector-Only RAG</h4>
-              <span class="badge-neutral">vector_only</span>
-            </div>
-            <div class="grid grid-cols-2 gap-2 text-xs">
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Avg Fact Recall</span>
-                <strong class="text-lg font-bold">${(v.avg_fact_recall * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Citation Accuracy</span>
-                <strong class="text-lg font-bold">${(v.avg_citation_accuracy * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Multi-Doc Coverage</span>
-                <strong class="text-lg font-bold">${(v.avg_multi_doc_coverage * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Avg Query Latency</span>
-                <strong class="text-lg font-bold">${v.avg_latency_ms} ms</strong>
-              </div>
-            </div>
-          </div>
-
-          <div class="surface-subcard space-y-2.5 border-brand-300 dark:border-brand-800">
-            <div class="flex items-center justify-between">
-              <h4 class="text-sm font-bold text-slate-900 dark:text-slate-100">Automated Hybrid GraphRAG</h4>
-              <span class="badge-brand">hybrid (Vector+BM25+KG+Comm)</span>
-            </div>
-            <div class="grid grid-cols-2 gap-2 text-xs">
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Avg Fact Recall</span>
-                <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_fact_recall * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Citation Accuracy</span>
-                <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_citation_accuracy * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Multi-Doc Coverage</span>
-                <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_multi_doc_coverage * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Avg Query Latency</span>
-                <strong class="text-lg font-bold">${g.avg_latency_ms} ms</strong>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Question ID &amp; Category</th>
-                <th>Benchmark Question</th>
-                <th>Vector-Only Recall</th>
-                <th>Hybrid GraphRAG Recall</th>
-                <th>KG Paths</th>
-                <th>Latency (Vec / KG)</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${res.comparisons
-                .map(
-                  (c) => `
-                <tr>
-                  <td>
-                    <code class="font-mono text-xs font-semibold">${escapeHtml(c.question_id)}</code>
-                    <div class="mt-1"><span class="badge-neutral">${escapeHtml(c.category)}</span></div>
-                  </td>
-                  <td class="text-xs max-w-md">${escapeHtml(c.question)}</td>
-                  <td class="font-mono">${(c.vector_only.fact_recall * 100).toFixed(0)}%</td>
-                  <td class="font-mono font-bold text-emerald-600 dark:text-emerald-400">${(c.hybrid_graphrag.fact_recall * 100).toFixed(0)}%</td>
-                  <td class="font-mono text-xs">${c.hybrid_graphrag.graph_path_count} paths</td>
-                  <td class="font-mono text-xs whitespace-nowrap">${c.vector_only.latency_ms} ms / ${c.hybrid_graphrag.latency_ms} ms</td>
-                </tr>`
-                )
-                .join("")}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `;
+    const fetchOpts = { method: "POST" };
+    if (customPayload) {
+      fetchOpts.body = JSON.stringify(customPayload);
+    }
+    const res = await apiFetch("/api/evaluation/run", fetchOpts);
+    renderEvaluationReport(res);
   } catch (err) {
     container.innerHTML = renderErrorState(err.message);
   } finally {
-    btn.disabled = state.principal?.role === "viewer";
-    btn.textContent = "Run Live Benchmark Suite";
+    const canWrite = state.principal?.role === "admin" || state.principal?.role === "analyst";
+    if (btn) {
+      btn.disabled = !canWrite;
+      btn.textContent = "Run Live Benchmark Suite";
+    }
+    if (customBtn) customBtn.disabled = !canWrite;
   }
 }
 
@@ -2196,10 +2527,162 @@ function switchTab(tabName, updateHash = true) {
   if (validTab === "overview") loadOverview();
   if (validTab === "documents") loadDocuments();
   if (validTab === "explorer") loadGraphExplorer();
+  if (validTab === "query") loadQueryWorkspaceContext();
   if (validTab === "evaluation") renderInitialEvaluationState();
   if (validTab === "jobs") loadJobsAndLogs();
   if (validTab === "users") loadUsersAndAuditLogs();
   if (validTab === "config") loadConfig();
+}
+
+function closeCommandPalette() {
+  document.getElementById("cmd-palette-modal")?.classList.add("hidden");
+}
+
+async function openCommandPalette() {
+  const modal = document.getElementById("cmd-palette-modal");
+  const input = document.getElementById("cmd-palette-input");
+  if (!modal || !input) return;
+  modal.classList.remove("hidden");
+  input.value = "";
+  state.cmdSelectedIndex = 0;
+
+  if (!state.documentsCache.length) {
+    try {
+      state.documentsCache = await apiFetch("/api/documents");
+    } catch (_) {}
+  }
+  if (!state.graphEntitiesCache.length) {
+    try {
+      state.graphEntitiesCache = await apiFetch("/api/graph/entities?limit=150");
+    } catch (_) {}
+  }
+
+  renderCommandPaletteResults("");
+  input.focus();
+}
+
+function buildCommandPaletteItems() {
+  const isAdmin = state.principal?.role === "admin";
+  const canWrite = state.principal?.role === "admin" || state.principal?.role === "analyst";
+  const items = [];
+
+  Object.entries(ROUTE_META).forEach(([tabKey, meta]) => {
+    if (tabKey === "users" && !isAdmin) return;
+    items.push({
+      kind: "Tab",
+      label: meta.title,
+      meta: `Go to #${tabKey}`,
+      searchText: `${tabKey} ${meta.breadcrumb} ${meta.title}`.toLowerCase(),
+      action: () => switchTab(tabKey, true),
+    });
+  });
+
+  items.push({
+    kind: "Action",
+    label: state.theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode",
+    meta: "Theme",
+    searchText: "theme dark light mode appearance",
+    action: () => applyTheme(state.theme === "dark" ? "light" : "dark"),
+  });
+  if (canWrite) {
+    items.push({
+      kind: "Action",
+      label: "Load Synthetic Demo Corpus (3 Docs)",
+      meta: "Ingestion",
+      searchText: "load demo corpus fixtures seed synthetic documents",
+      action: () => triggerDemoCorpusLoad(),
+    });
+  }
+  items.push({
+    kind: "Action",
+    label: "Export Active Subgraph as JSON",
+    meta: "Graph Export",
+    searchText: "export graph subgraph json download",
+    action: () => exportActiveSubgraph("json"),
+  });
+
+  (state.documentsCache || []).slice(0, 20).forEach((doc) => {
+    items.push({
+      kind: "Document",
+      label: doc.filename,
+      meta: `${doc.visibility || "tenant"} • ${doc.chunk_count} chunks`,
+      searchText: `doc document ${doc.filename} ${doc.doc_id}`.toLowerCase(),
+      action: () => {
+        switchTab("documents", true);
+        openChunkInspector(doc.doc_id, doc.filename);
+      },
+    });
+  });
+
+  (state.graphEntitiesCache || []).slice(0, 40).forEach((ent) => {
+    items.push({
+      kind: "Entity",
+      label: ent.canonical_name,
+      meta: ent.entity_type,
+      searchText: `entity graph ${ent.canonical_name} ${ent.entity_type}`.toLowerCase(),
+      action: () => jumpToEntityInExplorer(ent.canonical_name),
+    });
+  });
+
+  return items;
+}
+
+function jumpToEntityInExplorer(entityName) {
+  const searchEl = document.getElementById("graph-search");
+  const entTypeEl = document.getElementById("graph-entity-type");
+  const relTypeEl = document.getElementById("graph-rel-type");
+  if (searchEl) searchEl.value = entityName;
+  if (entTypeEl) entTypeEl.value = "";
+  if (relTypeEl) relTypeEl.value = "";
+  switchTab("explorer", true);
+}
+
+function renderCommandPaletteResults(rawQuery = "") {
+  const box = document.getElementById("cmd-palette-results");
+  if (!box) return;
+  const q = rawQuery.trim().toLowerCase();
+  const all = buildCommandPaletteItems();
+  const filtered = q
+    ? all.filter((it) => it.searchText.includes(q) || it.label.toLowerCase().includes(q)).slice(0, 14)
+    : all.slice(0, 12);
+
+  state.cmdFilteredItems = filtered;
+  if (state.cmdSelectedIndex >= filtered.length) {
+    state.cmdSelectedIndex = 0;
+  }
+
+  if (!filtered.length) {
+    box.innerHTML = `<div class="py-8 text-center text-xs text-slate-500">No matching tabs, documents, or entities in your authorized scope.</div>`;
+    return;
+  }
+
+  const badgeClassMap = {
+    Tab: "badge-brand",
+    Action: "badge-purple",
+    Document: "badge-success",
+    Entity: "badge-neutral",
+  };
+  box.innerHTML = filtered
+    .map(
+      (it, idx) => `
+      <button type="button" role="option" aria-selected="${idx === state.cmdSelectedIndex}" data-cmd-idx="${idx}" class="cmd-item ${
+        idx === state.cmdSelectedIndex ? "cmd-item-active" : ""
+      }">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <span class="${badgeClassMap[it.kind] || "badge-neutral"} text-[10px] shrink-0">${escapeHtml(it.kind)}</span>
+          <span class="font-semibold truncate">${escapeHtml(it.label)}</span>
+        </div>
+        <span class="text-[11px] font-mono text-slate-500 shrink-0">${escapeHtml(it.meta)}</span>
+      </button>`
+    )
+    .join("");
+}
+
+function executeCommandPaletteItem(item) {
+  closeCommandPalette();
+  if (item && typeof item.action === "function") {
+    item.action();
+  }
 }
 
 async function triggerDemoCorpusLoad() {
@@ -2311,6 +2794,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       const docId = actionBtn.dataset.docId;
       const filename = actionBtn.dataset.filename;
       if (action === "inspect-chunks") openChunkInspector(docId, filename);
+      if (action === "inspect-entities") openDocEntitiesModal(docId, filename);
+      if (action === "reindex-doc") triggerDocumentReindex(docId, filename, actionBtn);
       if (action === "manage-acl") openDocAclModal(docId);
       if (action === "prompt-delete") openDeleteConfirmationModal(docId, filename);
     }
@@ -2414,6 +2899,35 @@ document.addEventListener("DOMContentLoaded", async () => {
     const revokeKeyBtn = e.target.closest("[data-revoke-api-key]");
     if (revokeKeyBtn && revokeKeyBtn.dataset.revokeApiKey) {
       revokeApiKey(revokeKeyBtn.dataset.revokeApiKey, revokeKeyBtn);
+    }
+
+    const jumpEntityBtn = e.target.closest("[data-jump-entity]");
+    if (jumpEntityBtn && jumpEntityBtn.dataset.jumpEntity) {
+      document.getElementById("doc-entities-modal")?.classList.add("hidden");
+      jumpToEntityInExplorer(jumpEntityBtn.dataset.jumpEntity);
+    }
+
+    const replayBtn = e.target.closest("[data-replay-query-id]");
+    if (replayBtn && replayBtn.dataset.replayQueryId) {
+      replaySavedQuery(replayBtn.dataset.replayQueryId);
+    }
+
+    const setSrcBtn = e.target.closest("[data-set-path-src]");
+    if (setSrcBtn && setSrcBtn.dataset.setPathSrc) {
+      const sel = document.getElementById("path-source-select");
+      if (sel) {
+        sel.value = setSrcBtn.dataset.setPathSrc;
+        showBanner(`Path Finder Source set to '${setSrcBtn.dataset.entityLabel || setSrcBtn.dataset.setPathSrc}'.`, "info");
+      }
+    }
+
+    const setTgtBtn = e.target.closest("[data-set-path-tgt]");
+    if (setTgtBtn && setTgtBtn.dataset.setPathTgt) {
+      const sel = document.getElementById("path-target-select");
+      if (sel) {
+        sel.value = setTgtBtn.dataset.setPathTgt;
+        showBanner(`Path Finder Target set to '${setTgtBtn.dataset.entityLabel || setTgtBtn.dataset.setPathTgt}'.`, "info");
+      }
     }
   });
 
@@ -2799,6 +3313,57 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btn-close-chunks")?.addEventListener("click", () => {
     document.getElementById("chunk-inspector-modal").classList.add("hidden");
   });
+  document.getElementById("btn-close-doc-entities")?.addEventListener("click", () => {
+    document.getElementById("doc-entities-modal")?.classList.add("hidden");
+  });
+
+  // Drag-and-drop upload zone
+  const dropzoneEl = document.getElementById("upload-dropzone");
+  const fileInputEl = document.getElementById("file-input");
+  const filePreviewEl = document.getElementById("upload-file-preview");
+  const updateUploadPreview = (file) => {
+    if (!filePreviewEl) return;
+    if (file) {
+      filePreviewEl.textContent = `Selected: ${file.name} (${formatBytes(file.size)})`;
+    } else {
+      filePreviewEl.textContent = "Supports .md, .txt, .pdf, .json, .csv (max 10 MB)";
+    }
+  };
+  fileInputEl?.addEventListener("change", () => {
+    updateUploadPreview(fileInputEl.files?.[0] || null);
+  });
+  if (dropzoneEl && fileInputEl) {
+    dropzoneEl.addEventListener("click", () => {
+      if (!fileInputEl.disabled) fileInputEl.click();
+    });
+    dropzoneEl.addEventListener("keydown", (evt) => {
+      if ((evt.key === "Enter" || evt.key === " ") && !fileInputEl.disabled) {
+        evt.preventDefault();
+        fileInputEl.click();
+      }
+    });
+    ["dragenter", "dragover"].forEach((evName) => {
+      dropzoneEl.addEventListener(evName, (evt) => {
+        evt.preventDefault();
+        if (!fileInputEl.disabled) dropzoneEl.classList.add("dropzone-active");
+      });
+    });
+    ["dragleave", "drop"].forEach((evName) => {
+      dropzoneEl.addEventListener(evName, (evt) => {
+        evt.preventDefault();
+        dropzoneEl.classList.remove("dropzone-active");
+      });
+    });
+    dropzoneEl.addEventListener("drop", (evt) => {
+      if (fileInputEl.disabled) return;
+      const droppedFile = evt.dataTransfer?.files?.[0];
+      if (!droppedFile) return;
+      const dt = new window.DataTransfer();
+      dt.items.add(droppedFile);
+      fileInputEl.files = dt.files;
+      updateUploadPreview(droppedFile);
+    });
+  }
   document.getElementById("btn-cancel-delete")?.addEventListener("click", () => {
     document.getElementById("delete-confirm-modal").classList.add("hidden");
     state.pendingDeleteDoc = null;
@@ -2806,16 +3371,60 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btn-confirm-delete")?.addEventListener("click", confirmDeleteDocument);
 
   window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if (state.principal) {
+        e.preventDefault();
+        openCommandPalette();
+      }
+      return;
+    }
     if (e.key === "Escape") {
       document.getElementById("chunk-inspector-modal")?.classList.add("hidden");
+      document.getElementById("doc-entities-modal")?.classList.add("hidden");
       document.getElementById("delete-confirm-modal")?.classList.add("hidden");
       document.getElementById("user-form-modal")?.classList.add("hidden");
       document.getElementById("user-confirm-modal")?.classList.add("hidden");
       document.getElementById("doc-acl-modal")?.classList.add("hidden");
       document.getElementById("change-password-modal")?.classList.add("hidden");
       document.getElementById("uncertain-merge-modal")?.classList.add("hidden");
+      closeCommandPalette();
       closeLoginModal();
     }
+  });
+
+  // Command Palette controls
+  document.getElementById("btn-open-cmd-palette")?.addEventListener("click", openCommandPalette);
+  document.getElementById("btn-close-cmd-palette")?.addEventListener("click", closeCommandPalette);
+  document.getElementById("cmd-palette-modal")?.addEventListener("click", (e) => {
+    if (e.target.id === "cmd-palette-modal") closeCommandPalette();
+  });
+  document.getElementById("cmd-palette-input")?.addEventListener("input", (e) => {
+    state.cmdSelectedIndex = 0;
+    renderCommandPaletteResults(e.target.value);
+  });
+  document.getElementById("cmd-palette-input")?.addEventListener("keydown", (e) => {
+    const items = state.cmdFilteredItems || [];
+    if (!items.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.cmdSelectedIndex = (state.cmdSelectedIndex + 1) % items.length;
+      renderCommandPaletteResults(e.target.value);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.cmdSelectedIndex = (state.cmdSelectedIndex - 1 + items.length) % items.length;
+      renderCommandPaletteResults(e.target.value);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const chosen = items[state.cmdSelectedIndex] || items[0];
+      if (chosen) executeCommandPaletteItem(chosen);
+    }
+  });
+  document.getElementById("cmd-palette-results")?.addEventListener("click", (e) => {
+    const row = e.target.closest("[data-cmd-idx]");
+    if (!row) return;
+    const idx = parseInt(row.dataset.cmdIdx, 10);
+    const chosen = (state.cmdFilteredItems || [])[idx];
+    if (chosen) executeCommandPaletteItem(chosen);
   });
 
   // Merge uncertain entity modal buttons
@@ -2856,6 +3465,13 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   document.getElementById("btn-export-graph-json")?.addEventListener("click", () => exportActiveSubgraph("json"));
   document.getElementById("btn-export-graph-md")?.addEventListener("click", () => exportActiveSubgraph("markdown"));
+  document.getElementById("btn-download-svg")?.addEventListener("click", () => {
+    const svg = document.getElementById("graph-svg");
+    if (!svg) return;
+    const serialized = new window.XMLSerializer().serializeToString(svg);
+    triggerFileDownload("knowledge-graph.svg", serialized, "image/svg+xml;charset=utf-8");
+    showBanner("Downloaded SVG knowledge graph vector graphic.", "success");
+  });
   document.getElementById("btn-export-qa-json")?.addEventListener("click", () => exportLastQuery("json"));
   document.getElementById("btn-export-qa-md")?.addEventListener("click", () => exportLastQuery("markdown"));
 
@@ -2931,9 +3547,48 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   });
   document.getElementById("query-form")?.addEventListener("submit", runQuery);
+  document.getElementById("query-input")?.addEventListener("keydown", (evt) => {
+    if ((evt.ctrlKey || evt.metaKey) && evt.key === "Enter") {
+      evt.preventDefault();
+      document.getElementById("query-form")?.requestSubmit();
+    }
+  });
+  document.getElementById("query-doc-checkboxes")?.addEventListener("change", () => {
+    const selected = document.querySelectorAll(".query-scope-doc-cb:checked").length;
+    const total = document.querySelectorAll(".query-scope-doc-cb").length;
+    const summaryEl = document.getElementById("query-scope-summary");
+    if (summaryEl) {
+      summaryEl.textContent = selected > 0 ? `${selected} Selected Doc(s)` : `All Authorized Docs (${total})`;
+    }
+  });
 
   // Evaluation benchmark
-  document.getElementById("btn-run-eval")?.addEventListener("click", runEvaluationSuite);
+  document.getElementById("btn-run-eval")?.addEventListener("click", () => runEvaluationSuite(null));
+  document.getElementById("custom-eval-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = document.getElementById("custom-eval-question")?.value.trim() || "";
+    const factsRaw = document.getElementById("custom-eval-facts")?.value || "";
+    const shouldAbstain = Boolean(document.getElementById("custom-eval-abstain")?.checked);
+    const expectedFacts = factsRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (q.length < 5) {
+      showBanner("Please enter a benchmark question (at least 5 characters).", "error");
+      return;
+    }
+    runEvaluationSuite({
+      dataset_label: "Custom Workspace Benchmark",
+      questions: [
+        {
+          question: q,
+          expected_facts: expectedFacts,
+          should_abstain: shouldAbstain,
+          category: shouldAbstain ? "custom_abstention" : "custom_query",
+        },
+      ],
+    });
+  });
 
   // Configuration update form
   document.getElementById("config-form")?.addEventListener("submit", async (e) => {

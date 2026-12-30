@@ -124,6 +124,11 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-2.5">
+        <button type="button" id="btn-open-cmd-palette" class="btn-outline text-xs gap-2" aria-label="Open quick command palette (Ctrl+K)" title="Quick jump to tabs, documents, or entities (Ctrl+K)">
+          <svg class="w-3.5 h-3.5 text-slate-400" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span class="hidden sm:inline">Quick Jump</span>
+          <kbd class="kbd-chip">Ctrl+K</kbd>
+        </button>
         <button type="button" id="btn-load-demo" class="btn-secondary" title="Ingest 3 clearly labeled synthetic enterprise documents">
           <span>Load Synthetic Demo Corpus (3 Docs)</span>
         </button>
@@ -192,6 +197,31 @@
         <!-- Populated dynamically by loadOverview() -->
       </div>
 
+      <!-- Graph Topology Health & Centrality Hubs Panel -->
+      <div id="graph-analytics-panel" class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div class="lg:col-span-5 surface-card p-5 space-y-4">
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="text-sm font-bold text-slate-900 dark:text-slate-100">Graph Topology Health</h3>
+              <p class="text-xs text-slate-500 dark:text-slate-400">Live NetworkX metrics computed over your ACL-scoped graph.</p>
+            </div>
+            <span class="badge-brand">Live Analytics</span>
+          </div>
+          <div id="topology-metrics-grid" class="grid grid-cols-2 gap-3 text-xs"></div>
+        </div>
+
+        <div class="lg:col-span-7 surface-card p-5 space-y-3">
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="text-sm font-bold text-slate-900 dark:text-slate-100">Top Centrality Hubs &amp; Bridge Entities</h3>
+              <p class="text-xs text-slate-500 dark:text-slate-400">Highest-degree entities connecting cross-document paths. Click any hub to inspect in Graph Explorer.</p>
+            </div>
+            <span class="badge-purple">Degree Centrality</span>
+          </div>
+          <div id="top-hubs-list" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5"></div>
+        </div>
+      </div>
+
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div class="surface-card p-5">
           <div class="flex items-center justify-between mb-4">
@@ -238,23 +268,37 @@
           </div>
         </div>
 
-        <form id="upload-form" class="mt-4 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-          <div class="sm:col-span-6">
-            <label for="file-input" class="form-label">Select Document File</label>
-            <input type="file" id="file-input" accept=".txt,.md,.pdf,.json,.csv" required class="form-input text-xs file:mr-3 file:py-1 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-brand-50 file:text-brand-700 dark:file:bg-brand-950 dark:file:text-brand-300" />
+        <form id="upload-form" class="mt-4 space-y-3">
+          <div id="upload-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a document here or click to choose a file">
+            <div class="flex flex-col items-center justify-center gap-1.5">
+              <svg class="w-6 h-6 text-brand-500" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0-4 4m4-4 4 4M4 16.5v1.5A2 2 0 0 0 6 20h12a2 2 0 0 0 2-2v-1.5"/></svg>
+              <p class="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                Drag &amp; drop a document here, or <span class="text-brand-600 dark:text-brand-400 underline">browse files</span>
+              </p>
+              <p id="upload-file-preview" class="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                Supports .md, .txt, .pdf, .json, .csv (max 10 MB)
+              </p>
+            </div>
           </div>
-          <div class="sm:col-span-3">
-            <label for="upload-visibility" class="form-label">Access Scope (ACL)</label>
-            <select id="upload-visibility" class="form-input text-xs py-2">
-              <option value="tenant">Tenant-Wide (All Roles)</option>
-              <option value="restricted">Analysts &amp; Admins Only</option>
-              <option value="private">Private (Owner &amp; Admins)</option>
-            </select>
-          </div>
-          <div class="sm:col-span-3 flex justify-end">
-            <button type="submit" id="btn-upload" class="btn-primary w-full">
-              Upload &amp; Index Document
-            </button>
+
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+            <div class="sm:col-span-6">
+              <label for="file-input" class="form-label">Select Document File</label>
+              <input type="file" id="file-input" accept=".txt,.md,.pdf,.json,.csv" required class="form-input text-xs file:mr-3 file:py-1 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-brand-50 file:text-brand-700 dark:file:bg-brand-950 dark:file:text-brand-300" />
+            </div>
+            <div class="sm:col-span-3">
+              <label for="upload-visibility" class="form-label">Access Scope (ACL)</label>
+              <select id="upload-visibility" class="form-input text-xs py-2">
+                <option value="tenant">Tenant-Wide (All Roles)</option>
+                <option value="restricted">Analysts &amp; Admins Only</option>
+                <option value="private">Private (Owner &amp; Admins)</option>
+              </select>
+            </div>
+            <div class="sm:col-span-3 flex justify-end">
+              <button type="submit" id="btn-upload" class="btn-primary w-full">
+                Upload &amp; Index Document
+              </button>
+            </div>
           </div>
         </form>
 
@@ -432,6 +476,7 @@
             <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Graph viewport and export controls">
               <button type="button" id="btn-export-graph-json" class="btn-outline btn-xs" title="Download visible subgraph as JSON">Export JSON</button>
               <button type="button" id="btn-export-graph-md" class="btn-outline btn-xs" title="Download visible subgraph &amp; provenance as Markdown">Export MD</button>
+              <button type="button" id="btn-download-svg" class="btn-outline btn-xs" title="Download rendered SVG graph graphic">Download SVG</button>
               <button type="button" id="btn-zoom-in" class="btn-outline btn-xs" aria-label="Zoom in graph">+</button>
               <button type="button" id="btn-zoom-out" class="btn-outline btn-xs" aria-label="Zoom out graph">−</button>
               <button type="button" id="btn-zoom-reset" class="btn-outline btn-xs">Reset View</button>
@@ -518,9 +563,22 @@
 
         <form id="query-form" class="space-y-4">
           <div>
-            <label for="query-input" class="form-label">Analytical Question</label>
+            <div class="flex items-center justify-between">
+              <label for="query-input" class="form-label">Analytical Question</label>
+              <span class="text-[11px] text-slate-500">Press <kbd class="kbd-chip">Ctrl+Enter</kbd> to submit</span>
+            </div>
             <textarea id="query-input" rows="3" required placeholder="Ask a multi-hop, temporal, regulatory, or global thematic question across your documents..." class="form-input"></textarea>
           </div>
+
+          <details id="query-doc-scope-container" class="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 px-3.5 py-2.5 text-xs">
+            <summary class="flex items-center justify-between cursor-pointer font-semibold text-slate-700 dark:text-slate-300 select-none">
+              <span>Document Scope Filter (Optional)</span>
+              <span id="query-scope-summary" class="badge-neutral text-[10px]">All Authorized Docs</span>
+            </summary>
+            <div id="query-doc-checkboxes" class="mt-2.5 pt-2.5 border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              <span class="text-slate-500">Loading authorized documents...</span>
+            </div>
+          </details>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
             <div>
@@ -575,6 +633,8 @@
 
           <div id="query-explanation" class="rounded-lg bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 px-3.5 py-2 text-xs text-emerald-900 dark:text-emerald-200 font-medium"></div>
 
+          <div id="query-alerts-box" class="hidden space-y-2"></div>
+
           <div id="query-answer-box"></div>
         </div>
 
@@ -596,6 +656,20 @@
           </div>
         </div>
       </div>
+
+      <!-- Recent Query History & Instant Replay -->
+      <div class="surface-card p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-bold text-slate-900 dark:text-slate-100">Recent Query History &amp; Instant Replay</h3>
+            <p class="text-xs text-slate-500 dark:text-slate-400">
+              Click any saved query to reload its verified answer, citations, and graph paths with live ACL validation.
+            </p>
+          </div>
+          <span class="badge-neutral">Persistent Snapshots</span>
+        </div>
+        <div id="query-history-list" class="space-y-2"></div>
+      </div>
     </section>
 
     <!-- ================================================================== -->
@@ -614,6 +688,34 @@
             Run Live Benchmark Suite
           </button>
         </div>
+
+        <details class="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 text-xs">
+          <summary class="cursor-pointer font-semibold text-slate-800 dark:text-slate-200 flex items-center justify-between select-none">
+            <span>Custom Benchmark Builder — Test Your Own Documents</span>
+            <span class="badge-brand text-[10px]">Vector-Only vs Hybrid</span>
+          </summary>
+          <form id="custom-eval-form" class="mt-3 pt-3 border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+            <div class="lg:col-span-5">
+              <label for="custom-eval-question" class="form-label">Benchmark Question</label>
+              <input type="text" id="custom-eval-question" required minlength="5" maxlength="1000" placeholder="e.g., How does Service A depend on Database B?" class="form-input text-xs" />
+            </div>
+            <div class="lg:col-span-4">
+              <label for="custom-eval-facts" class="form-label">Expected Facts (Comma-Separated)</label>
+              <input type="text" id="custom-eval-facts" placeholder="e.g., Service A, Database B, 99.9%" class="form-input text-xs" />
+            </div>
+            <div class="lg:col-span-1 pb-2">
+              <label class="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300 font-medium">
+                <input type="checkbox" id="custom-eval-abstain" class="rounded border-slate-300 text-brand-600 focus:ring-brand-500" />
+                <span>Abstain?</span>
+              </label>
+            </div>
+            <div class="lg:col-span-2">
+              <button type="submit" id="btn-run-custom-eval" class="btn-secondary w-full text-xs py-2">
+                Run Custom Eval
+              </button>
+            </div>
+          </form>
+        </details>
 
         <div id="eval-results-container"></div>
       </div>
@@ -1259,6 +1361,38 @@
       <div class="flex items-center justify-end gap-2.5 pt-2">
         <button type="button" id="btn-cancel-merge" class="btn-outline">Cancel</button>
         <button type="button" id="btn-confirm-merge" class="btn-primary">Confirm Merge</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================================================================== -->
+  <!-- DOCUMENT ENTITIES PROVENANCE MODAL                                   -->
+  <!-- ==================================================================== -->
+  <div id="doc-entities-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4" role="dialog" aria-modal="true" aria-labelledby="doc-entities-title">
+    <div class="surface-card w-full max-w-2xl max-h-[85vh] flex flex-col shadow-2xl border border-slate-200 dark:border-slate-800">
+      <div class="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+        <h3 id="doc-entities-title" class="text-sm font-bold text-slate-900 dark:text-slate-100">Extracted Document Entities</h3>
+        <button type="button" id="btn-close-doc-entities" class="btn-outline btn-xs">Close</button>
+      </div>
+      <div id="doc-entities-content" class="p-5 overflow-y-auto space-y-2.5 text-xs flex-1"></div>
+    </div>
+  </div>
+
+  <!-- ==================================================================== -->
+  <!-- COMMAND PALETTE MODAL (Ctrl+K Quick Navigation & Search)             -->
+  <!-- ==================================================================== -->
+  <div id="cmd-palette-modal" class="hidden fixed inset-0 z-50 flex items-start justify-center bg-slate-950/75 backdrop-blur-sm p-4 pt-16 sm:pt-24" role="dialog" aria-modal="true" aria-labelledby="cmd-palette-title">
+    <div class="surface-card w-full max-w-xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+      <div class="flex items-center gap-3 px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+        <svg class="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <label id="cmd-palette-title" for="cmd-palette-input" class="sr-only">Quick Command Palette Search</label>
+        <input type="text" id="cmd-palette-input" autocomplete="off" placeholder="Jump to tab, entity, document, or action..." class="w-full bg-transparent text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none" />
+        <button type="button" id="btn-close-cmd-palette" class="kbd-chip hover:opacity-80" aria-label="Close command palette">ESC</button>
+      </div>
+      <div id="cmd-palette-results" class="max-h-80 overflow-y-auto p-2 space-y-1" role="listbox" aria-label="Quick navigation results"></div>
+      <div class="px-4 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-center justify-between text-[11px] text-slate-500">
+        <span>Use <kbd class="kbd-chip">↑</kbd> <kbd class="kbd-chip">↓</kbd> to navigate • <kbd class="kbd-chip">Enter</kbd> to open</span>
+        <span>Tenant-Scoped Search</span>
       </div>
     </div>
   </div>
