@@ -418,9 +418,10 @@ async function loadOverview() {
   kpiGrid.innerHTML = renderLoadingSkeleton(6);
 
   try {
-    const [data, comms] = await Promise.all([
+    const [data, comms, analytics] = await Promise.all([
       apiFetch("/api/overview"),
       apiFetch("/api/graph/communities"),
+      apiFetch("/api/graph/analytics").catch(() => null),
     ]);
 
     const kpis = [
@@ -471,7 +472,7 @@ async function loadOverview() {
     kpiGrid.innerHTML = kpis
       .map(
         (k) => `
-      <div class="surface-card p-4 flex flex-col justify-between ${k.border} shadow-xs">
+      <div class="kpi-card flex flex-col justify-between ${k.border}">
         <div class="flex items-center justify-between">
           <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">${escapeHtml(k.label)}</span>
           <span aria-hidden="true">${k.icon}</span>
@@ -481,6 +482,58 @@ async function loadOverview() {
       </div>`
       )
       .join("");
+
+    // Graph Topology Health & Centrality Hubs
+    const topoGrid = document.getElementById("topology-metrics-grid");
+    const hubsBox = document.getElementById("top-hubs-list");
+    if (topoGrid && hubsBox && analytics) {
+      const explicitPct = Math.round((analytics.explicit_ratio || 0) * 100);
+      topoGrid.innerHTML = `
+        <div class="surface-subcard">
+          <span class="text-[11px] text-slate-500 block">Graph Density</span>
+          <strong class="text-base font-bold font-mono text-slate-900 dark:text-slate-100">${Number(analytics.density || 0).toFixed(3)}</strong>
+          <span class="text-[10px] text-slate-500 block">Avg deg: ${analytics.avg_degree ?? 0}</span>
+        </div>
+        <div class="surface-subcard">
+          <span class="text-[11px] text-slate-500 block">Connected Components</span>
+          <strong class="text-base font-bold font-mono text-slate-900 dark:text-slate-100">${analytics.connected_components ?? 0}</strong>
+          <span class="text-[10px] text-slate-500 block">${analytics.isolated_nodes_count ?? 0} isolated node(s)</span>
+        </div>
+        <div class="surface-subcard col-span-2">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-[11px] text-slate-500">Explicit vs. Inferred Edge Ratio</span>
+            <strong class="font-mono text-xs text-emerald-600 dark:text-emerald-400">${explicitPct}% explicit</strong>
+          </div>
+          <div class="eval-bar-track">
+            <div class="eval-bar-fill bg-emerald-500" style="width:${explicitPct}%"></div>
+          </div>
+          <div class="flex items-center justify-between mt-1 text-[10px] text-slate-500">
+            <span>${analytics.explicit_edge_count ?? 0} explicit claims</span>
+            <span>${analytics.inferred_edge_count ?? 0} model-inferred</span>
+          </div>
+        </div>
+      `;
+
+      const hubs = analytics.top_hubs || [];
+      hubsBox.innerHTML = hubs.length
+        ? hubs
+            .slice(0, 6)
+            .map(
+              (h) => `
+          <button type="button" data-jump-entity="${escapeHtml(h.canonical_name)}" class="surface-subcard text-left hover:border-brand-400 dark:hover:border-brand-600 transition-colors space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-xs text-slate-900 dark:text-slate-100 truncate">${escapeHtml(h.canonical_name)}</span>
+              <span class="badge-brand font-mono text-[10px] shrink-0">deg ${h.degree}</span>
+            </div>
+            <div class="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+              ${renderEntityTypeBadge(h.entity_type)}
+              <span class="font-mono">cent ${(Number(h.degree_centrality || 0) * 100).toFixed(1)}%</span>
+            </div>
+          </button>`
+            )
+            .join("")
+        : `<div class="col-span-2 text-xs text-slate-500 py-6 text-center">Ingest documents to compute centrality hubs and bridge entities.</div>`;
+    }
 
     // Entity distribution bars
     const maxEnt = Math.max(1, ...data.knowledge_graph.entity_types.map((x) => x.count));
@@ -2565,6 +2618,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     const revokeKeyBtn = e.target.closest("[data-revoke-api-key]");
     if (revokeKeyBtn && revokeKeyBtn.dataset.revokeApiKey) {
       revokeApiKey(revokeKeyBtn.dataset.revokeApiKey, revokeKeyBtn);
+    }
+
+    const jumpEntityBtn = e.target.closest("[data-jump-entity]");
+    if (jumpEntityBtn && jumpEntityBtn.dataset.jumpEntity) {
+      jumpToEntityInExplorer(jumpEntityBtn.dataset.jumpEntity);
     }
   });
 
