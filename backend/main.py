@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterator, List, Literal, Optional, Set, Tuple
 
 from fastapi import (
     BackgroundTasks,
+    Body,
     Cookie,
     Depends,
     FastAPI,
@@ -65,6 +66,7 @@ from backend.retrieval import execute_hybrid_retrieval
 from backend.schemas import (
     ApiKeyCreateRequest,
     ConfigUpdateRequest,
+    CustomEvaluationRequest,
     DocumentACLUpdateRequest,
     DocumentSummary,
     LoginRequest,
@@ -2353,12 +2355,20 @@ def get_query_history_snapshot(
 
 @app.post("/api/evaluation/run")
 def run_evaluation_endpoint(
+    req: Optional[CustomEvaluationRequest] = Body(default=None),
     principal: Principal = Depends(resolve_principal),
 ) -> Dict[str, Any]:
-    """Run the reproducible benchmark comparing Conventional Vector RAG vs. Hybrid GraphRAG."""
+    """Run the built-in or custom comparative benchmark comparing Vector-Only RAG vs. Hybrid GraphRAG."""
     require_role(principal, ("admin", "analyst"))
     auth_doc_ids = get_authorized_doc_ids_for_principal(principal)
-    return run_comparative_evaluation(tenant_id=principal.tenant_id, doc_ids=auth_doc_ids)
+    custom_qs = [q.model_dump() for q in req.questions] if req else None
+    label = req.dataset_label if req else None
+    return run_comparative_evaluation(
+        tenant_id=principal.tenant_id,
+        doc_ids=auth_doc_ids,
+        custom_questions=custom_qs,
+        dataset_label=label,
+    )
 
 
 @app.get("/api/jobs")
