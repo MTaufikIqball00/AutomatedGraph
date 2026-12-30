@@ -1572,6 +1572,163 @@ def get_document_chunks(
     return [dict(r) for r in rows]
 
 
+@app.get("/api/documents/{doc_id}/entities")
+def get_document_entities(
+    doc_id: str,
+    request: Request,
+    principal: Principal = Depends(resolve_principal),
+) -> List[Dict[str, Any]]:
+    """List canonical knowledge graph entities extracted from an authorized document."""
+    require_permission(principal, "documents:read")
+    require_permission(principal, "graph:read")
+    auth_docs = set(get_authorized_doc_ids_for_principal(principal))
+    if doc_id not in auth_docs:
+        with get_db_connection() as conn:
+            exists = conn.execute(
+                "SELECT doc_id FROM documents WHERE tenant_id = ? AND doc_id = ?",
+                (principal.tenant_id, doc_id),
+            ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Document not found in tenant scope.")
+        record_audit_event(
+            tenant_id=principal.tenant_id,
+            actor_user_id=principal.user_id,
+            actor_username=principal.username,
+            actor_role=principal.role,
+            action="documents.read_entities",
+            target_type="document",
+            target_id=doc_id,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "document_acl_restricted"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: you do not have permission to inspect entities for this restricted document.",
+        )
+
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT e.entity_id, e.canonical_name, e.entity_type, e.confidence,
+                   e.community_id, e.description, e.aliases_json,
+                   COUNT(em.mention_id) AS mention_count
+            FROM entity_mentions em
+            JOIN entities e ON e.tenant_id = em.tenant_id AND e.entity_id = em.entity_id
+            WHERE em.tenant_id = ? AND em.doc_id = ?
+            GROUP BY e.entity_id
+            ORDER BY mention_count DESC, e.confidence DESC, e.canonical_name ASC
+            """,
+            (principal.tenant_id, doc_id),
+        ).fetchall()
+    result: List[Dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["aliases"] = json.loads(item.pop("aliases_json", "[]") or "[]")
+        item["mention_count"] = int(item["mention_count"])
+        result.append(item)
+    return result
+
+
+@app.post("/api/documents/{doc_id}/reindex")
+def reindex_document(
+    doc_id: str,
+    request: Request,
+    principal: Principal = Depends(resolve_principal),
+) -> Dict[str, Any]:
+    """Re-run entity extraction, resolution, embeddings, and communities for an existing document."""
+    require_role(principal, ("admin", "analyst"), action_name="reindex_document", target_id=doc_id)
+    auth_docs = set(get_authorized_doc_ids_for_principal(principal))
+    with get_db_connection() as conn:
+        doc = conn.execute(
+            """
+            SELECT doc_id, filename, mime_type, is_synthetic_demo, owner_user_id,
+                   visibility, allowed_roles_json, allowed_user_ids_json
+            FROM documents
+            WHERE tenant_id = ? AND doc_id = ?
+            """,
+            (principal.tenant_id, doc_id),
+        ).fetchone()
+        if not doc:
+            raise HTTPException(status_code=404, detail="Document not found in tenant scope.")
+        is_owner_or_admin = principal.role == "admin" or doc["owner_user_id"] == principal.user_id
+        if doc_id not in auth_docs or not is_owner_or_admin:
+            record_audit_event(
+                tenant_id=principal.tenant_id,
+                actor_user_id=principal.user_id,
+                actor_username=principal.username,
+                actor_role=principal.role,
+                action="document.reindex",
+                target_type="document",
+                target_id=doc_id,
+                status="denied",
+                ip_address=_client_ip(request),
+                details={"reason": "not_owner_or_unauthorized"},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: only administrators or the document owner can re-index this document.",
+            )
+        chunk_rows = conn.execute(
+            """
+            SELECT page_number, section_title, text
+            FROM chunks
+            WHERE tenant_id = ? AND doc_id = ?
+            ORDER BY chunk_index ASC
+            """,
+            (principal.tenant_id, doc_id),
+        ).fetchall()
+
+    if not chunk_rows:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Cannot re-index document because no stored text chunks were found.",
+        )
+
+    parts: List[str] = []
+    last_page: Optional[int] = None
+    for row in chunk_rows:
+        page_num = int(row["page_number"] or 1)
+        if last_page != page_num:
+            if page_num > 1 or last_page is not None:
+                parts.append(f"[Page {page_num}]")
+            last_page = page_num
+        parts.append(str(row["text"] or "").strip())
+    reconstructed = "\n\n".join(p for p in parts if p)
+    raw_bytes = reconstructed.encode("utf-8")
+
+    res = ingest_and_index_document(
+        tenant_id=principal.tenant_id,
+        filename=str(doc["filename"]),
+        raw_bytes=raw_bytes,
+        mime_type=str(doc["mime_type"] or "text/markdown"),
+        is_synthetic_demo=bool(doc["is_synthetic_demo"]),
+        owner_user_id=str(doc["owner_user_id"]),
+        visibility=str(doc["visibility"] or "tenant"),
+        allowed_roles=json.loads(doc["allowed_roles_json"] or '["admin","analyst","viewer"]'),
+        allowed_user_ids=json.loads(doc["allowed_user_ids_json"] or "[]"),
+        override_text=reconstructed,
+    )
+    record_audit_event(
+        tenant_id=principal.tenant_id,
+        actor_user_id=principal.user_id,
+        actor_username=principal.username,
+        actor_role=principal.role,
+        action="document.reindex",
+        target_type="document",
+        target_id=doc_id,
+        status="success",
+        ip_address=_client_ip(request),
+        details={
+            "filename": doc["filename"],
+            "chunk_count": res.get("chunk_count"),
+            "entity_count": res.get("entity_count"),
+            "relationship_count": res.get("relationship_count"),
+        },
+    )
+    return res
+
+
 @app.delete("/api/documents/{doc_id}")
 def delete_document(
     doc_id: str,
