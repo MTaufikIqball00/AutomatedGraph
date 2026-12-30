@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterator, List, Literal, Optional, Set, Tuple
 
 from fastapi import (
     BackgroundTasks,
+    Body,
     Cookie,
     Depends,
     FastAPI,
@@ -65,6 +66,7 @@ from backend.retrieval import execute_hybrid_retrieval
 from backend.schemas import (
     ApiKeyCreateRequest,
     ConfigUpdateRequest,
+    CustomEvaluationRequest,
     DocumentACLUpdateRequest,
     DocumentSummary,
     LoginRequest,
@@ -1572,6 +1574,163 @@ def get_document_chunks(
     return [dict(r) for r in rows]
 
 
+@app.get("/api/documents/{doc_id}/entities")
+def get_document_entities(
+    doc_id: str,
+    request: Request,
+    principal: Principal = Depends(resolve_principal),
+) -> List[Dict[str, Any]]:
+    """List canonical knowledge graph entities extracted from an authorized document."""
+    require_permission(principal, "documents:read")
+    require_permission(principal, "graph:read")
+    auth_docs = set(get_authorized_doc_ids_for_principal(principal))
+    if doc_id not in auth_docs:
+        with get_db_connection() as conn:
+            exists = conn.execute(
+                "SELECT doc_id FROM documents WHERE tenant_id = ? AND doc_id = ?",
+                (principal.tenant_id, doc_id),
+            ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Document not found in tenant scope.")
+        record_audit_event(
+            tenant_id=principal.tenant_id,
+            actor_user_id=principal.user_id,
+            actor_username=principal.username,
+            actor_role=principal.role,
+            action="documents.read_entities",
+            target_type="document",
+            target_id=doc_id,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "document_acl_restricted"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: you do not have permission to inspect entities for this restricted document.",
+        )
+
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT e.entity_id, e.canonical_name, e.entity_type, e.confidence,
+                   e.community_id, e.description, e.aliases_json,
+                   COUNT(em.mention_id) AS mention_count
+            FROM entity_mentions em
+            JOIN entities e ON e.tenant_id = em.tenant_id AND e.entity_id = em.entity_id
+            WHERE em.tenant_id = ? AND em.doc_id = ?
+            GROUP BY e.entity_id
+            ORDER BY mention_count DESC, e.confidence DESC, e.canonical_name ASC
+            """,
+            (principal.tenant_id, doc_id),
+        ).fetchall()
+    result: List[Dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["aliases"] = json.loads(item.pop("aliases_json", "[]") or "[]")
+        item["mention_count"] = int(item["mention_count"])
+        result.append(item)
+    return result
+
+
+@app.post("/api/documents/{doc_id}/reindex")
+def reindex_document(
+    doc_id: str,
+    request: Request,
+    principal: Principal = Depends(resolve_principal),
+) -> Dict[str, Any]:
+    """Re-run entity extraction, resolution, embeddings, and communities for an existing document."""
+    require_role(principal, ("admin", "analyst"), action_name="reindex_document", target_id=doc_id)
+    auth_docs = set(get_authorized_doc_ids_for_principal(principal))
+    with get_db_connection() as conn:
+        doc = conn.execute(
+            """
+            SELECT doc_id, filename, mime_type, is_synthetic_demo, owner_user_id,
+                   visibility, allowed_roles_json, allowed_user_ids_json
+            FROM documents
+            WHERE tenant_id = ? AND doc_id = ?
+            """,
+            (principal.tenant_id, doc_id),
+        ).fetchone()
+        if not doc:
+            raise HTTPException(status_code=404, detail="Document not found in tenant scope.")
+        is_owner_or_admin = principal.role == "admin" or doc["owner_user_id"] == principal.user_id
+        if doc_id not in auth_docs or not is_owner_or_admin:
+            record_audit_event(
+                tenant_id=principal.tenant_id,
+                actor_user_id=principal.user_id,
+                actor_username=principal.username,
+                actor_role=principal.role,
+                action="document.reindex",
+                target_type="document",
+                target_id=doc_id,
+                status="denied",
+                ip_address=_client_ip(request),
+                details={"reason": "not_owner_or_unauthorized"},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: only administrators or the document owner can re-index this document.",
+            )
+        chunk_rows = conn.execute(
+            """
+            SELECT page_number, section_title, text
+            FROM chunks
+            WHERE tenant_id = ? AND doc_id = ?
+            ORDER BY chunk_index ASC
+            """,
+            (principal.tenant_id, doc_id),
+        ).fetchall()
+
+    if not chunk_rows:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Cannot re-index document because no stored text chunks were found.",
+        )
+
+    parts: List[str] = []
+    last_page: Optional[int] = None
+    for row in chunk_rows:
+        page_num = int(row["page_number"] or 1)
+        if last_page != page_num:
+            if page_num > 1 or last_page is not None:
+                parts.append(f"[Page {page_num}]")
+            last_page = page_num
+        parts.append(str(row["text"] or "").strip())
+    reconstructed = "\n\n".join(p for p in parts if p)
+    raw_bytes = reconstructed.encode("utf-8")
+
+    res = ingest_and_index_document(
+        tenant_id=principal.tenant_id,
+        filename=str(doc["filename"]),
+        raw_bytes=raw_bytes,
+        mime_type=str(doc["mime_type"] or "text/markdown"),
+        is_synthetic_demo=bool(doc["is_synthetic_demo"]),
+        owner_user_id=str(doc["owner_user_id"]),
+        visibility=str(doc["visibility"] or "tenant"),
+        allowed_roles=json.loads(doc["allowed_roles_json"] or '["admin","analyst","viewer"]'),
+        allowed_user_ids=json.loads(doc["allowed_user_ids_json"] or "[]"),
+        override_text=reconstructed,
+    )
+    record_audit_event(
+        tenant_id=principal.tenant_id,
+        actor_user_id=principal.user_id,
+        actor_username=principal.username,
+        actor_role=principal.role,
+        action="document.reindex",
+        target_type="document",
+        target_id=doc_id,
+        status="success",
+        ip_address=_client_ip(request),
+        details={
+            "filename": doc["filename"],
+            "chunk_count": res.get("chunk_count"),
+            "entity_count": res.get("entity_count"),
+            "relationship_count": res.get("relationship_count"),
+        },
+    )
+    return res
+
+
 @app.delete("/api/documents/{doc_id}")
 def delete_document(
     doc_id: str,
@@ -1841,6 +2000,17 @@ def list_communities(
     return [c.model_dump() for c in store.get_communities(principal.tenant_id, doc_ids=auth_doc_ids)]
 
 
+@app.get("/api/graph/analytics")
+def get_graph_analytics(
+    principal: Principal = Depends(resolve_principal),
+) -> Dict[str, Any]:
+    """Return ACL-scoped graph topology metrics, centrality hubs, and bridge entities."""
+    require_permission(principal, "graph:read")
+    auth_doc_ids = get_authorized_doc_ids_for_principal(principal)
+    store = KnowledgeGraphStore()
+    return store.compute_graph_analytics(tenant_id=principal.tenant_id, doc_ids=auth_doc_ids)
+
+
 @app.get("/api/graph/entities")
 def list_graph_entities(
     limit: int = Query(default=200, ge=1, le=500),
@@ -2074,32 +2244,7 @@ def execute_query(
         "embedding_provider": settings.embedding_provider,
     }
 
-    with get_db_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO query_logs (
-                query_id, tenant_id, user_id, question, routed_strategy,
-                abstained, latency_ms, citation_count, graph_path_count,
-                prompt_injection_blocked, metrics_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                query_id,
-                principal.tenant_id,
-                principal.user_id,
-                req.question,
-                ret["routed_strategy"],
-                1 if gen["abstained"] else 0,
-                latency_ms,
-                len(gen["citations"]),
-                len(ret["graph_paths"]),
-                len(gen["prompt_injection_warnings"]),
-                json.dumps(metrics),
-                now,
-            ),
-        )
-
-    return QueryResponse(
+    response_obj = QueryResponse(
         query_id=query_id,
         question=req.question,
         routed_strategy=ret["routed_strategy"],
@@ -2117,15 +2262,124 @@ def execute_query(
         citation_verification=citation_verification,
     )
 
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO query_logs (
+                query_id, tenant_id, user_id, question, routed_strategy,
+                abstained, latency_ms, citation_count, graph_path_count,
+                prompt_injection_blocked, metrics_json, response_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                query_id,
+                principal.tenant_id,
+                principal.user_id,
+                req.question,
+                ret["routed_strategy"],
+                1 if gen["abstained"] else 0,
+                latency_ms,
+                len(gen["citations"]),
+                len(ret["graph_paths"]),
+                len(gen["prompt_injection_warnings"]),
+                json.dumps(metrics),
+                response_obj.model_dump_json(),
+                now,
+            ),
+        )
+
+    return response_obj
+
+
+@app.get("/api/query/history")
+def list_query_history(
+    limit: int = Query(default=20, ge=1, le=50),
+    principal: Principal = Depends(resolve_principal),
+) -> List[Dict[str, Any]]:
+    """Return recent query summaries for replay (admins see tenant queries; others see own queries)."""
+    require_permission(principal, "query:execute")
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT query_id, user_id, question, routed_strategy, abstained,
+                   latency_ms, citation_count, graph_path_count,
+                   CASE WHEN response_json IS NOT NULL AND response_json != '' THEN 1 ELSE 0 END AS has_snapshot,
+                   created_at
+            FROM query_logs
+            WHERE tenant_id = ? AND (? = 'admin' OR user_id = ?)
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (principal.tenant_id, principal.role, principal.user_id, limit),
+        ).fetchall()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["abstained"] = bool(item["abstained"])
+        item["has_snapshot"] = bool(item["has_snapshot"])
+        out.append(item)
+    return out
+
+
+@app.get("/api/query/history/{query_id}")
+def get_query_history_snapshot(
+    query_id: str,
+    principal: Principal = Depends(resolve_principal),
+) -> Dict[str, Any]:
+    """Retrieve a saved QueryResponse snapshot for instant replay with live ACL re-validation."""
+    require_permission(principal, "query:execute")
+    with get_db_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT query_id, user_id, response_json
+            FROM query_logs
+            WHERE tenant_id = ? AND query_id = ? AND (? = 'admin' OR user_id = ?)
+            """,
+            (principal.tenant_id, query_id, principal.role, principal.user_id),
+        ).fetchone()
+    if not row or not row["response_json"]:
+        raise HTTPException(
+            status_code=404,
+            detail="Saved query snapshot not found in your authorized history.",
+        )
+    try:
+        snapshot = json.loads(row["response_json"])
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=500, detail="Stored query snapshot is corrupted.") from exc
+
+    # Re-verify that every cited document in the saved snapshot is still authorized for caller
+    auth_doc_ids = set(get_authorized_doc_ids_for_principal(principal))
+    cited_doc_ids: Set[str] = set()
+    for c in snapshot.get("citations") or []:
+        if c.get("doc_id"):
+            cited_doc_ids.add(str(c["doc_id"]))
+    for gp in snapshot.get("graph_paths") or []:
+        for d_id in gp.get("source_doc_ids") or []:
+            cited_doc_ids.add(str(d_id))
+    if cited_doc_ids and not cited_doc_ids.issubset(auth_doc_ids):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: one or more source documents referenced in this saved query are no longer in your authorized scope.",
+        )
+    return snapshot
+
 
 @app.post("/api/evaluation/run")
 def run_evaluation_endpoint(
+    req: Optional[CustomEvaluationRequest] = Body(default=None),
     principal: Principal = Depends(resolve_principal),
 ) -> Dict[str, Any]:
-    """Run the reproducible benchmark comparing Conventional Vector RAG vs. Hybrid GraphRAG."""
+    """Run the built-in or custom comparative benchmark comparing Vector-Only RAG vs. Hybrid GraphRAG."""
     require_role(principal, ("admin", "analyst"))
     auth_doc_ids = get_authorized_doc_ids_for_principal(principal)
-    return run_comparative_evaluation(tenant_id=principal.tenant_id, doc_ids=auth_doc_ids)
+    custom_qs = [q.model_dump() for q in req.questions] if req else None
+    label = req.dataset_label if req else None
+    return run_comparative_evaluation(
+        tenant_id=principal.tenant_id,
+        doc_ids=auth_doc_ids,
+        custom_questions=custom_qs,
+        dataset_label=label,
+    )
 
 
 @app.get("/api/jobs")

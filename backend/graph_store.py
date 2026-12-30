@@ -1638,3 +1638,95 @@ class KnowledgeGraphStore:
             "resolved_by": actor_user_id,
             "resolved_at": now,
         }
+
+    def compute_graph_analytics(
+        self,
+        tenant_id: str,
+        doc_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Compute ACL-scoped Knowledge Graph topology health, centrality hubs, and bridge entities."""
+        g = self.build_networkx_graph(tenant_id, include_inferred=True, doc_ids=doc_ids)
+        node_count = g.number_of_nodes()
+        edge_count = g.number_of_edges()
+
+        if node_count == 0:
+            return {
+                "node_count": 0,
+                "edge_count": 0,
+                "explicit_edge_count": 0,
+                "inferred_edge_count": 0,
+                "explicit_ratio": 0.0,
+                "density": 0.0,
+                "connected_components": 0,
+                "isolated_nodes_count": 0,
+                "avg_degree": 0.0,
+                "top_hubs": [],
+                "top_bridges": [],
+            }
+
+        explicit_edges = 0
+        inferred_edges = 0
+        for _, _, edata in g.edges(data=True):
+            if edata.get("is_inferred"):
+                inferred_edges += 1
+            else:
+                explicit_edges += 1
+
+        ug = nx.Graph()
+        for nid, ndata in g.nodes(data=True):
+            ug.add_node(nid, **ndata)
+        for u, v in g.edges():
+            if u != v:
+                ug.add_edge(u, v)
+
+        connected_components = nx.number_connected_components(ug)
+        isolated_nodes_count = sum(1 for _, deg in g.degree() if deg == 0)
+        avg_degree = round(sum(deg for _, deg in g.degree()) / max(1, node_count), 2)
+        density = round(float(nx.density(ug)), 4) if node_count > 1 else 0.0
+        deg_centrality = nx.degree_centrality(ug) if node_count > 1 else {n: 0.0 for n in ug.nodes()}
+
+        if node_count <= 200 and ug.number_of_edges() > 0:
+            btw_centrality = nx.betweenness_centrality(ug, normalized=True)
+        else:
+            btw_centrality = deg_centrality
+
+        hub_items: List[Dict[str, Any]] = []
+        for nid, ndata in g.nodes(data=True):
+            hub_items.append(
+                {
+                    "entity_id": str(nid),
+                    "canonical_name": str(ndata.get("canonical_name") or nid),
+                    "entity_type": str(ndata.get("entity_type") or "CONCEPT"),
+                    "community_id": ndata.get("community_id"),
+                    "degree": int(g.degree(nid)),
+                    "degree_centrality": round(float(deg_centrality.get(nid, 0.0)), 4),
+                    "betweenness_centrality": round(float(btw_centrality.get(nid, 0.0)), 4),
+                }
+            )
+
+        top_hubs = sorted(
+            hub_items,
+            key=lambda x: (-x["degree"], -x["degree_centrality"], x["canonical_name"]),
+        )[:8]
+        top_bridges = [
+            item
+            for item in sorted(
+                hub_items,
+                key=lambda x: (-x["betweenness_centrality"], -x["degree"], x["canonical_name"]),
+            )[:5]
+            if item["betweenness_centrality"] > 0 or item["degree"] > 0
+        ]
+
+        return {
+            "node_count": node_count,
+            "edge_count": edge_count,
+            "explicit_edge_count": explicit_edges,
+            "inferred_edge_count": inferred_edges,
+            "explicit_ratio": round(explicit_edges / edge_count, 4) if edge_count > 0 else 0.0,
+            "density": density,
+            "connected_components": connected_components,
+            "isolated_nodes_count": isolated_nodes_count,
+            "avg_degree": avg_degree,
+            "top_hubs": top_hubs,
+            "top_bridges": top_bridges,
+        }

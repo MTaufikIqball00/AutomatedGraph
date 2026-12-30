@@ -311,6 +311,21 @@ class ApiKeyCreateRequest(BaseModel):
     expires_days: Optional[int] = Field(default=None, ge=1, le=3650)
 
 
+class CustomEvalQuestion(BaseModel):
+    """Single user-defined benchmark case for comparing Vector-Only RAG vs Hybrid GraphRAG."""
+    question: str = Field(..., min_length=5, max_length=1000)
+    expected_facts: List[str] = Field(default_factory=list, max_length=15)
+    should_abstain: bool = False
+    category: str = Field(default="custom", max_length=60)
+    expected_doc_ids_min: int = Field(default=1, ge=0, le=10)
+
+
+class CustomEvaluationRequest(BaseModel):
+    """Optional payload for running a custom evaluation suite against authorized tenant docs."""
+    dataset_label: Optional[str] = Field(default=None, max_length=120)
+    questions: List[CustomEvalQuestion] = Field(..., min_length=1, max_length=15)
+
+
 class ConfigUpdateRequest(BaseModel):
     """Authorized runtime configuration update payload."""
     llm_provider: Optional[Literal["local", "openai", "ollama"]] = None

@@ -290,6 +290,7 @@ CREATE TABLE IF NOT EXISTS query_logs (
     graph_path_count INTEGER NOT NULL DEFAULT 0,
     prompt_injection_blocked INTEGER NOT NULL DEFAULT 0,
     metrics_json TEXT NOT NULL DEFAULT '{}',
+    response_json TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (tenant_id, query_id)
 );
@@ -368,6 +369,12 @@ def _run_column_migrations(conn: sqlite3.Connection) -> None:
     }
     if "token_version" not in user_cols:
         conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1;")
+
+    qlog_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(query_logs);").fetchall()
+    }
+    if "response_json" not in qlog_cols:
+        conn.execute("ALTER TABLE query_logs ADD COLUMN response_json TEXT;")
 
     unc_cols = {
         row[1] for row in conn.execute("PRAGMA table_info(uncertain_matches);").fetchall()

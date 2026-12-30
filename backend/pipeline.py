@@ -268,6 +268,7 @@ def ingest_and_index_document(
     allowed_roles: Optional[List[str]] = None,
     allowed_user_ids: Optional[List[str]] = None,
     db_path: Optional[str] = None,
+    override_text: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute the complete 7-stage ingestion & indexing pipeline for a document:
@@ -287,7 +288,14 @@ def ingest_and_index_document(
         try:
             # Stage 1: Parse & validate BEFORE mutating existing document metadata/ACL ownership
             update_job_record(tenant_id, job_id, JobStatus.RUNNING.value, "parsing_document", 15, db_path=db_path)
-            text, doc_metadata = extract_text_from_file(filename, raw_bytes)
+            if override_text is not None:
+                text = override_text
+                doc_metadata: Dict[str, Any] = {
+                    "reindexed_from_chunks": True,
+                    "source_filename": filename,
+                }
+            else:
+                text, doc_metadata = extract_text_from_file(filename, raw_bytes)
             if is_synthetic_demo:
                 doc_metadata["synthetic_demo_fixture"] = True
         except Exception as exc:
