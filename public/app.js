@@ -187,7 +187,7 @@ function resetWorkspaceState() {
     graphRenderer.clearHighlightedPath();
     graphRenderer.render([], []);
   }
-  ["doc-acl-modal", "user-form-modal", "user-confirm-modal", "uncertain-merge-modal", "change-password-modal", "chunks-modal", "confirm-modal", "cmd-palette-modal"].forEach((id) => {
+  ["doc-acl-modal", "doc-entities-modal", "user-form-modal", "user-confirm-modal", "uncertain-merge-modal", "change-password-modal", "chunks-modal", "confirm-modal", "cmd-palette-modal"].forEach((id) => {
     document.getElementById(id)?.classList.add("hidden");
   });
 }
@@ -719,6 +719,14 @@ function renderFilteredDocuments() {
                   <button type="button" class="btn-outline btn-xs" data-action="inspect-chunks" data-doc-id="${escapeHtml(d.doc_id)}" data-filename="${escapeHtml(d.filename)}">
                     Chunks
                   </button>
+                  <button type="button" class="btn-outline btn-xs" data-action="inspect-entities" data-doc-id="${escapeHtml(d.doc_id)}" data-filename="${escapeHtml(d.filename)}">
+                    Entities
+                  </button>
+                  <button type="button" class="btn-outline btn-xs" data-action="reindex-doc" data-doc-id="${escapeHtml(d.doc_id)}" data-filename="${escapeHtml(d.filename)}" ${
+                !canEditAcl ? "disabled title='Only Admin or document owner can re-index'" : ""
+              }>
+                    Re-index
+                  </button>
                   <button type="button" class="btn-outline btn-xs" data-action="manage-acl" data-doc-id="${escapeHtml(d.doc_id)}" ${
                 !canEditAcl ? "disabled title='Only Admin or document owner can modify ACL'" : ""
               }>
@@ -817,6 +825,75 @@ async function openChunkInspector(docId, filename) {
       : renderEmptyState({ title: "No Chunks Found", description: "This document has no indexed chunks." });
   } catch (err) {
     list.innerHTML = renderErrorState(err.message);
+  }
+}
+
+async function openDocEntitiesModal(docId, filename) {
+  const modal = document.getElementById("doc-entities-modal");
+  const title = document.getElementById("doc-entities-title");
+  const box = document.getElementById("doc-entities-content");
+  if (!modal || !title || !box) return;
+
+  modal.classList.remove("hidden");
+  title.textContent = `Extracted Entities — ${filename}`;
+  box.innerHTML = renderLoadingSkeleton(3);
+
+  try {
+    const entities = await apiFetch(`/api/documents/${encodeURIComponent(docId)}/entities`);
+    title.textContent = `Extracted Entities — ${filename} (${entities.length})`;
+    box.innerHTML = entities.length
+      ? entities
+          .map(
+            (ent) => `
+        <div class="surface-subcard flex flex-wrap items-center justify-between gap-2">
+          <div class="space-y-1 min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              ${renderEntityTypeBadge(ent.entity_type)}
+              <strong class="text-slate-900 dark:text-slate-100">${escapeHtml(ent.canonical_name)}</strong>
+              <span class="badge-neutral font-mono text-[10px]">${ent.mention_count} mention(s)</span>
+            </div>
+            ${
+              ent.aliases && ent.aliases.length
+                ? `<div class="text-[11px] text-slate-500">Aliases: ${escapeHtml(ent.aliases.join(", "))}</div>`
+                : ""
+            }
+          </div>
+          <button type="button" class="btn-outline btn-xs shrink-0" data-jump-entity="${escapeHtml(ent.canonical_name)}">
+            Inspect in Graph →
+          </button>
+        </div>`
+          )
+          .join("")
+      : renderEmptyState({
+          title: "No Entities Extracted",
+          description: "This document currently has no canonical knowledge graph entities.",
+        });
+  } catch (err) {
+    box.innerHTML = renderErrorState(err.message);
+  }
+}
+
+async function triggerDocumentReindex(docId, filename, btnEl = null) {
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Re-indexing...";
+  }
+  try {
+    const res = await apiFetch(`/api/documents/${encodeURIComponent(docId)}/reindex`, {
+      method: "POST",
+    });
+    showBanner(
+      `Re-indexed '${filename}': ${res.chunk_count} chunks, ${res.entity_count} entities, ${res.relationship_count} edges.`,
+      "success"
+    );
+    await loadDocuments();
+  } catch (err) {
+    showBanner(`Re-index failed: ${err.message}`, "error");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Re-index";
+    }
   }
 }
 
@@ -2515,6 +2592,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       const docId = actionBtn.dataset.docId;
       const filename = actionBtn.dataset.filename;
       if (action === "inspect-chunks") openChunkInspector(docId, filename);
+      if (action === "inspect-entities") openDocEntitiesModal(docId, filename);
+      if (action === "reindex-doc") triggerDocumentReindex(docId, filename, actionBtn);
       if (action === "manage-acl") openDocAclModal(docId);
       if (action === "prompt-delete") openDeleteConfirmationModal(docId, filename);
     }
@@ -2622,6 +2701,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     const jumpEntityBtn = e.target.closest("[data-jump-entity]");
     if (jumpEntityBtn && jumpEntityBtn.dataset.jumpEntity) {
+      document.getElementById("doc-entities-modal")?.classList.add("hidden");
       jumpToEntityInExplorer(jumpEntityBtn.dataset.jumpEntity);
     }
   });
@@ -3008,6 +3088,57 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btn-close-chunks")?.addEventListener("click", () => {
     document.getElementById("chunk-inspector-modal").classList.add("hidden");
   });
+  document.getElementById("btn-close-doc-entities")?.addEventListener("click", () => {
+    document.getElementById("doc-entities-modal")?.classList.add("hidden");
+  });
+
+  // Drag-and-drop upload zone
+  const dropzoneEl = document.getElementById("upload-dropzone");
+  const fileInputEl = document.getElementById("file-input");
+  const filePreviewEl = document.getElementById("upload-file-preview");
+  const updateUploadPreview = (file) => {
+    if (!filePreviewEl) return;
+    if (file) {
+      filePreviewEl.textContent = `Selected: ${file.name} (${formatBytes(file.size)})`;
+    } else {
+      filePreviewEl.textContent = "Supports .md, .txt, .pdf, .json, .csv (max 10 MB)";
+    }
+  };
+  fileInputEl?.addEventListener("change", () => {
+    updateUploadPreview(fileInputEl.files?.[0] || null);
+  });
+  if (dropzoneEl && fileInputEl) {
+    dropzoneEl.addEventListener("click", () => {
+      if (!fileInputEl.disabled) fileInputEl.click();
+    });
+    dropzoneEl.addEventListener("keydown", (evt) => {
+      if ((evt.key === "Enter" || evt.key === " ") && !fileInputEl.disabled) {
+        evt.preventDefault();
+        fileInputEl.click();
+      }
+    });
+    ["dragenter", "dragover"].forEach((evName) => {
+      dropzoneEl.addEventListener(evName, (evt) => {
+        evt.preventDefault();
+        if (!fileInputEl.disabled) dropzoneEl.classList.add("dropzone-active");
+      });
+    });
+    ["dragleave", "drop"].forEach((evName) => {
+      dropzoneEl.addEventListener(evName, (evt) => {
+        evt.preventDefault();
+        dropzoneEl.classList.remove("dropzone-active");
+      });
+    });
+    dropzoneEl.addEventListener("drop", (evt) => {
+      if (fileInputEl.disabled) return;
+      const droppedFile = evt.dataTransfer?.files?.[0];
+      if (!droppedFile) return;
+      const dt = new window.DataTransfer();
+      dt.items.add(droppedFile);
+      fileInputEl.files = dt.files;
+      updateUploadPreview(droppedFile);
+    });
+  }
   document.getElementById("btn-cancel-delete")?.addEventListener("click", () => {
     document.getElementById("delete-confirm-modal").classList.add("hidden");
     state.pendingDeleteDoc = null;
@@ -3024,6 +3155,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     if (e.key === "Escape") {
       document.getElementById("chunk-inspector-modal")?.classList.add("hidden");
+      document.getElementById("doc-entities-modal")?.classList.add("hidden");
       document.getElementById("delete-confirm-modal")?.classList.add("hidden");
       document.getElementById("user-form-modal")?.classList.add("hidden");
       document.getElementById("user-confirm-modal")?.classList.add("hidden");
