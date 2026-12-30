@@ -2074,32 +2074,7 @@ def execute_query(
         "embedding_provider": settings.embedding_provider,
     }
 
-    with get_db_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO query_logs (
-                query_id, tenant_id, user_id, question, routed_strategy,
-                abstained, latency_ms, citation_count, graph_path_count,
-                prompt_injection_blocked, metrics_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                query_id,
-                principal.tenant_id,
-                principal.user_id,
-                req.question,
-                ret["routed_strategy"],
-                1 if gen["abstained"] else 0,
-                latency_ms,
-                len(gen["citations"]),
-                len(ret["graph_paths"]),
-                len(gen["prompt_injection_warnings"]),
-                json.dumps(metrics),
-                now,
-            ),
-        )
-
-    return QueryResponse(
+    response_obj = QueryResponse(
         query_id=query_id,
         question=req.question,
         routed_strategy=ret["routed_strategy"],
@@ -2116,6 +2091,107 @@ def execute_query(
         metrics=metrics,
         citation_verification=citation_verification,
     )
+
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO query_logs (
+                query_id, tenant_id, user_id, question, routed_strategy,
+                abstained, latency_ms, citation_count, graph_path_count,
+                prompt_injection_blocked, metrics_json, response_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                query_id,
+                principal.tenant_id,
+                principal.user_id,
+                req.question,
+                ret["routed_strategy"],
+                1 if gen["abstained"] else 0,
+                latency_ms,
+                len(gen["citations"]),
+                len(ret["graph_paths"]),
+                len(gen["prompt_injection_warnings"]),
+                json.dumps(metrics),
+                response_obj.model_dump_json(),
+                now,
+            ),
+        )
+
+    return response_obj
+
+
+@app.get("/api/query/history")
+def list_query_history(
+    limit: int = Query(default=20, ge=1, le=50),
+    principal: Principal = Depends(resolve_principal),
+) -> List[Dict[str, Any]]:
+    """Return recent query summaries for replay (admins see tenant queries; others see own queries)."""
+    require_permission(principal, "query:execute")
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT query_id, user_id, question, routed_strategy, abstained,
+                   latency_ms, citation_count, graph_path_count,
+                   CASE WHEN response_json IS NOT NULL AND response_json != '' THEN 1 ELSE 0 END AS has_snapshot,
+                   created_at
+            FROM query_logs
+            WHERE tenant_id = ? AND (? = 'admin' OR user_id = ?)
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (principal.tenant_id, principal.role, principal.user_id, limit),
+        ).fetchall()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["abstained"] = bool(item["abstained"])
+        item["has_snapshot"] = bool(item["has_snapshot"])
+        out.append(item)
+    return out
+
+
+@app.get("/api/query/history/{query_id}")
+def get_query_history_snapshot(
+    query_id: str,
+    principal: Principal = Depends(resolve_principal),
+) -> Dict[str, Any]:
+    """Retrieve a saved QueryResponse snapshot for instant replay with live ACL re-validation."""
+    require_permission(principal, "query:execute")
+    with get_db_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT query_id, user_id, response_json
+            FROM query_logs
+            WHERE tenant_id = ? AND query_id = ? AND (? = 'admin' OR user_id = ?)
+            """,
+            (principal.tenant_id, query_id, principal.role, principal.user_id),
+        ).fetchone()
+    if not row or not row["response_json"]:
+        raise HTTPException(
+            status_code=404,
+            detail="Saved query snapshot not found in your authorized history.",
+        )
+    try:
+        snapshot = json.loads(row["response_json"])
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=500, detail="Stored query snapshot is corrupted.") from exc
+
+    # Re-verify that every cited document in the saved snapshot is still authorized for caller
+    auth_doc_ids = set(get_authorized_doc_ids_for_principal(principal))
+    cited_doc_ids: Set[str] = set()
+    for c in snapshot.get("citations") or []:
+        if c.get("doc_id"):
+            cited_doc_ids.add(str(c["doc_id"]))
+    for gp in snapshot.get("graph_paths") or []:
+        for d_id in gp.get("source_doc_ids") or []:
+            cited_doc_ids.add(str(d_id))
+    if cited_doc_ids and not cited_doc_ids.issubset(auth_doc_ids):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: one or more source documents referenced in this saved query are no longer in your authorized scope.",
+        )
+    return snapshot
 
 
 @app.post("/api/evaluation/run")
