@@ -1645,7 +1645,7 @@ class KnowledgeGraphStore:
         doc_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Compute ACL-scoped Knowledge Graph topology health, centrality hubs, and bridge entities."""
-        g = self.build_networkx_graph(tenant_id, include_inferred=True, doc_ids=doc_ids)
+        g = self.build_networkx_graph(tenant_id, doc_ids=doc_ids)
         node_count = g.number_of_nodes()
         edge_count = g.number_of_edges()
 
