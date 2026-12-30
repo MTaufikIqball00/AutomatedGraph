@@ -2000,6 +2000,17 @@ def list_communities(
     return [c.model_dump() for c in store.get_communities(principal.tenant_id, doc_ids=auth_doc_ids)]
 
 
+@app.get("/api/graph/analytics")
+def get_graph_analytics(
+    principal: Principal = Depends(resolve_principal),
+) -> Dict[str, Any]:
+    """Return ACL-scoped graph topology metrics, centrality hubs, and bridge entities."""
+    require_permission(principal, "graph:read")
+    auth_doc_ids = get_authorized_doc_ids_for_principal(principal)
+    store = KnowledgeGraphStore()
+    return store.compute_graph_analytics(tenant_id=principal.tenant_id, doc_ids=auth_doc_ids)
+
+
 @app.get("/api/graph/entities")
 def list_graph_entities(
     limit: int = Query(default=200, ge=1, le=500),
