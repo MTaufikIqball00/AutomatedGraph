@@ -187,7 +187,7 @@ function resetWorkspaceState() {
     graphRenderer.clearHighlightedPath();
     graphRenderer.render([], []);
   }
-  ["doc-acl-modal", "user-form-modal", "user-confirm-modal", "uncertain-merge-modal", "change-password-modal", "chunks-modal", "confirm-modal"].forEach((id) => {
+  ["doc-acl-modal", "user-form-modal", "user-confirm-modal", "uncertain-merge-modal", "change-password-modal", "chunks-modal", "confirm-modal", "cmd-palette-modal"].forEach((id) => {
     document.getElementById(id)?.classList.add("hidden");
   });
 }
@@ -2202,6 +2202,157 @@ function switchTab(tabName, updateHash = true) {
   if (validTab === "config") loadConfig();
 }
 
+function closeCommandPalette() {
+  document.getElementById("cmd-palette-modal")?.classList.add("hidden");
+}
+
+async function openCommandPalette() {
+  const modal = document.getElementById("cmd-palette-modal");
+  const input = document.getElementById("cmd-palette-input");
+  if (!modal || !input) return;
+  modal.classList.remove("hidden");
+  input.value = "";
+  state.cmdSelectedIndex = 0;
+
+  if (!state.documentsCache.length) {
+    try {
+      state.documentsCache = await apiFetch("/api/documents");
+    } catch (_) {}
+  }
+  if (!state.graphEntitiesCache.length) {
+    try {
+      state.graphEntitiesCache = await apiFetch("/api/graph/entities?limit=150");
+    } catch (_) {}
+  }
+
+  renderCommandPaletteResults("");
+  input.focus();
+}
+
+function buildCommandPaletteItems() {
+  const isAdmin = state.principal?.role === "admin";
+  const canWrite = state.principal?.role === "admin" || state.principal?.role === "analyst";
+  const items = [];
+
+  Object.entries(ROUTE_META).forEach(([tabKey, meta]) => {
+    if (tabKey === "users" && !isAdmin) return;
+    items.push({
+      kind: "Tab",
+      label: meta.title,
+      meta: `Go to #${tabKey}`,
+      searchText: `${tabKey} ${meta.breadcrumb} ${meta.title}`.toLowerCase(),
+      action: () => switchTab(tabKey, true),
+    });
+  });
+
+  items.push({
+    kind: "Action",
+    label: state.theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode",
+    meta: "Theme",
+    searchText: "theme dark light mode appearance",
+    action: () => applyTheme(state.theme === "dark" ? "light" : "dark"),
+  });
+  if (canWrite) {
+    items.push({
+      kind: "Action",
+      label: "Load Synthetic Demo Corpus (3 Docs)",
+      meta: "Ingestion",
+      searchText: "load demo corpus fixtures seed synthetic documents",
+      action: () => triggerDemoCorpusLoad(),
+    });
+  }
+  items.push({
+    kind: "Action",
+    label: "Export Active Subgraph as JSON",
+    meta: "Graph Export",
+    searchText: "export graph subgraph json download",
+    action: () => exportActiveSubgraph("json"),
+  });
+
+  (state.documentsCache || []).slice(0, 20).forEach((doc) => {
+    items.push({
+      kind: "Document",
+      label: doc.filename,
+      meta: `${doc.visibility || "tenant"} • ${doc.chunk_count} chunks`,
+      searchText: `doc document ${doc.filename} ${doc.doc_id}`.toLowerCase(),
+      action: () => {
+        switchTab("documents", true);
+        openChunkInspector(doc.doc_id, doc.filename);
+      },
+    });
+  });
+
+  (state.graphEntitiesCache || []).slice(0, 40).forEach((ent) => {
+    items.push({
+      kind: "Entity",
+      label: ent.canonical_name,
+      meta: ent.entity_type,
+      searchText: `entity graph ${ent.canonical_name} ${ent.entity_type}`.toLowerCase(),
+      action: () => jumpToEntityInExplorer(ent.canonical_name),
+    });
+  });
+
+  return items;
+}
+
+function jumpToEntityInExplorer(entityName) {
+  const searchEl = document.getElementById("graph-search");
+  const entTypeEl = document.getElementById("graph-entity-type");
+  const relTypeEl = document.getElementById("graph-rel-type");
+  if (searchEl) searchEl.value = entityName;
+  if (entTypeEl) entTypeEl.value = "";
+  if (relTypeEl) relTypeEl.value = "";
+  switchTab("explorer", true);
+}
+
+function renderCommandPaletteResults(rawQuery = "") {
+  const box = document.getElementById("cmd-palette-results");
+  if (!box) return;
+  const q = rawQuery.trim().toLowerCase();
+  const all = buildCommandPaletteItems();
+  const filtered = q
+    ? all.filter((it) => it.searchText.includes(q) || it.label.toLowerCase().includes(q)).slice(0, 14)
+    : all.slice(0, 12);
+
+  state.cmdFilteredItems = filtered;
+  if (state.cmdSelectedIndex >= filtered.length) {
+    state.cmdSelectedIndex = 0;
+  }
+
+  if (!filtered.length) {
+    box.innerHTML = `<div class="py-8 text-center text-xs text-slate-500">No matching tabs, documents, or entities in your authorized scope.</div>`;
+    return;
+  }
+
+  const badgeClassMap = {
+    Tab: "badge-brand",
+    Action: "badge-purple",
+    Document: "badge-success",
+    Entity: "badge-neutral",
+  };
+  box.innerHTML = filtered
+    .map(
+      (it, idx) => `
+      <button type="button" role="option" aria-selected="${idx === state.cmdSelectedIndex}" data-cmd-idx="${idx}" class="cmd-item ${
+        idx === state.cmdSelectedIndex ? "cmd-item-active" : ""
+      }">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <span class="${badgeClassMap[it.kind] || "badge-neutral"} text-[10px] shrink-0">${escapeHtml(it.kind)}</span>
+          <span class="font-semibold truncate">${escapeHtml(it.label)}</span>
+        </div>
+        <span class="text-[11px] font-mono text-slate-500 shrink-0">${escapeHtml(it.meta)}</span>
+      </button>`
+    )
+    .join("");
+}
+
+function executeCommandPaletteItem(item) {
+  closeCommandPalette();
+  if (item && typeof item.action === "function") {
+    item.action();
+  }
+}
+
 async function triggerDemoCorpusLoad() {
   const btn = document.getElementById("btn-load-demo");
   btn.disabled = true;
@@ -2806,6 +2957,13 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btn-confirm-delete")?.addEventListener("click", confirmDeleteDocument);
 
   window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if (state.principal) {
+        e.preventDefault();
+        openCommandPalette();
+      }
+      return;
+    }
     if (e.key === "Escape") {
       document.getElementById("chunk-inspector-modal")?.classList.add("hidden");
       document.getElementById("delete-confirm-modal")?.classList.add("hidden");
@@ -2814,8 +2972,44 @@ document.addEventListener("DOMContentLoaded", async () => {
       document.getElementById("doc-acl-modal")?.classList.add("hidden");
       document.getElementById("change-password-modal")?.classList.add("hidden");
       document.getElementById("uncertain-merge-modal")?.classList.add("hidden");
+      closeCommandPalette();
       closeLoginModal();
     }
+  });
+
+  // Command Palette controls
+  document.getElementById("btn-open-cmd-palette")?.addEventListener("click", openCommandPalette);
+  document.getElementById("btn-close-cmd-palette")?.addEventListener("click", closeCommandPalette);
+  document.getElementById("cmd-palette-modal")?.addEventListener("click", (e) => {
+    if (e.target.id === "cmd-palette-modal") closeCommandPalette();
+  });
+  document.getElementById("cmd-palette-input")?.addEventListener("input", (e) => {
+    state.cmdSelectedIndex = 0;
+    renderCommandPaletteResults(e.target.value);
+  });
+  document.getElementById("cmd-palette-input")?.addEventListener("keydown", (e) => {
+    const items = state.cmdFilteredItems || [];
+    if (!items.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.cmdSelectedIndex = (state.cmdSelectedIndex + 1) % items.length;
+      renderCommandPaletteResults(e.target.value);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.cmdSelectedIndex = (state.cmdSelectedIndex - 1 + items.length) % items.length;
+      renderCommandPaletteResults(e.target.value);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const chosen = items[state.cmdSelectedIndex] || items[0];
+      if (chosen) executeCommandPaletteItem(chosen);
+    }
+  });
+  document.getElementById("cmd-palette-results")?.addEventListener("click", (e) => {
+    const row = e.target.closest("[data-cmd-idx]");
+    if (!row) return;
+    const idx = parseInt(row.dataset.cmdIdx, 10);
+    const chosen = (state.cmdFilteredItems || [])[idx];
+    if (chosen) executeCommandPaletteItem(chosen);
   });
 
   // Merge uncertain entity modal buttons

@@ -124,6 +124,11 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-2.5">
+        <button type="button" id="btn-open-cmd-palette" class="btn-outline text-xs gap-2" aria-label="Open quick command palette (Ctrl+K)" title="Quick jump to tabs, documents, or entities (Ctrl+K)">
+          <svg class="w-3.5 h-3.5 text-slate-400" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span class="hidden sm:inline">Quick Jump</span>
+          <kbd class="kbd-chip">Ctrl+K</kbd>
+        </button>
         <button type="button" id="btn-load-demo" class="btn-secondary" title="Ingest 3 clearly labeled synthetic enterprise documents">
           <span>Load Synthetic Demo Corpus (3 Docs)</span>
         </button>
@@ -1259,6 +1264,25 @@
       <div class="flex items-center justify-end gap-2.5 pt-2">
         <button type="button" id="btn-cancel-merge" class="btn-outline">Cancel</button>
         <button type="button" id="btn-confirm-merge" class="btn-primary">Confirm Merge</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================================================================== -->
+  <!-- COMMAND PALETTE MODAL (Ctrl+K Quick Navigation & Search)             -->
+  <!-- ==================================================================== -->
+  <div id="cmd-palette-modal" class="hidden fixed inset-0 z-50 flex items-start justify-center bg-slate-950/75 backdrop-blur-sm p-4 pt-16 sm:pt-24" role="dialog" aria-modal="true" aria-labelledby="cmd-palette-title">
+    <div class="surface-card w-full max-w-xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+      <div class="flex items-center gap-3 px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+        <svg class="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <label id="cmd-palette-title" for="cmd-palette-input" class="sr-only">Quick Command Palette Search</label>
+        <input type="text" id="cmd-palette-input" autocomplete="off" placeholder="Jump to tab, entity, document, or action..." class="w-full bg-transparent text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none" />
+        <button type="button" id="btn-close-cmd-palette" class="kbd-chip hover:opacity-80" aria-label="Close command palette">ESC</button>
+      </div>
+      <div id="cmd-palette-results" class="max-h-80 overflow-y-auto p-2 space-y-1" role="listbox" aria-label="Quick navigation results"></div>
+      <div class="px-4 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-center justify-between text-[11px] text-slate-500">
+        <span>Use <kbd class="kbd-chip">↑</kbd> <kbd class="kbd-chip">↓</kbd> to navigate • <kbd class="kbd-chip">Enter</kbd> to open</span>
+        <span>Tenant-Scoped Search</span>
       </div>
     </div>
   </div>
