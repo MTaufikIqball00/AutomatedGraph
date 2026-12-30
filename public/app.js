@@ -170,10 +170,15 @@ function resetWorkspaceState() {
   const qIn = document.getElementById("query-input");
   if (qIn) qIn.value = "";
 
-  ["documents-table-container", "uncertain-matches-container", "users-table-container", "api-keys-table-container", "audit-logs-container", "jobs-table-container", "logs-table-container"].forEach((id) => {
+  ["documents-table-container", "uncertain-matches-container", "users-table-container", "api-keys-table-container", "audit-logs-container", "jobs-table-container", "logs-table-container", "query-history-list"].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.innerHTML = "";
   });
+  const qAlerts = document.getElementById("query-alerts-box");
+  if (qAlerts) {
+    qAlerts.classList.add("hidden");
+    qAlerts.innerHTML = "";
+  }
   const cfgPre = document.getElementById("sanitized-config-json");
   if (cfgPre) cfgPre.textContent = "{}";
   const pathBox = document.getElementById("path-result-box");
@@ -1399,6 +1404,188 @@ function renderEdgeInspector(edge) {
 // TAB 4: QUERY & CITATION WORKSPACE
 // ============================================================================
 
+function renderQueryResponse(res, isReplay = false) {
+  state.lastQueryResult = res;
+  const cv = res.citation_verification || {};
+  const cvRefs = Array.isArray(cv.cited_references) ? cv.cited_references : [];
+  const cvVerified = Array.isArray(cv.verified_citations) ? cv.verified_citations : [];
+  const cvUnverified = Array.isArray(cv.unverified_citations) ? cv.unverified_citations : [];
+  const cvBadge = cvRefs.length
+    ? `<span class="${cvUnverified.length ? "badge-warning" : "badge-success"} font-mono" title="Live answer reference grounding check">Refs: ${cvVerified.length}/${cvRefs.length} verified</span>`
+    : "";
+  const replayBadge = isReplay
+    ? `<span class="badge-purple font-mono">Replayed Snapshot</span>`
+    : "";
+
+  document.getElementById("query-result-container").classList.remove("hidden");
+  document.getElementById("query-telemetry-badges").innerHTML = `
+    ${replayBadge}
+    <span class="badge-brand font-mono">Routed: ${escapeHtml(res.routed_strategy)}</span>
+    ${renderStatusBadge(res.abstained ? "Abstained" : "Grounded")}
+    ${cvBadge}
+    <span class="badge-neutral font-mono">${res.latency_ms} ms</span>
+  `;
+  document.getElementById("query-explanation").textContent = res.retrieval_explanation;
+
+  const alertsBox = document.getElementById("query-alerts-box");
+  if (alertsBox) {
+    const alertBlocks = [];
+    if (Array.isArray(res.contradictions_detected) && res.contradictions_detected.length) {
+      alertBlocks.push(`
+        <div class="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+          <strong class="font-bold block">Contradictory Evidence Detected (${res.contradictions_detected.length})</strong>
+          ${res.contradictions_detected.map((c) => `<div>• ${escapeHtml(c)}</div>`).join("")}
+        </div>`);
+    }
+    if (Array.isArray(res.prompt_injection_warnings) && res.prompt_injection_warnings.length) {
+      alertBlocks.push(`
+        <div class="rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50/90 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-900 dark:text-rose-200 space-y-1">
+          <strong class="font-bold block">Prompt Injection Neutralized (${res.prompt_injection_warnings.length})</strong>
+          ${res.prompt_injection_warnings.map((w) => `<div>• ${escapeHtml(w)}</div>`).join("")}
+        </div>`);
+    }
+    alertsBox.innerHTML = alertBlocks.join("");
+    alertsBox.classList.toggle("hidden", !alertBlocks.length);
+  }
+
+  document.getElementById("query-answer-box").innerHTML = renderStructuredGroundedAnswer(
+    res.answer,
+    res.abstained
+  );
+
+  const pathsList = document.getElementById("query-paths-list");
+  pathsList.innerHTML = (res.graph_paths || []).length
+    ? res.graph_paths
+        .map(
+          (p) => `
+        <div class="surface-subcard space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <code class="badge-brand font-mono">${escapeHtml(p.path_id)}</code>
+            <span class="${p.has_inferred_edge ? "badge-purple" : "badge-success"}">
+              ${p.has_inferred_edge ? "Contains Inferred Edge" : "Explicitly Stated Path"} • Conf: ${p.min_confidence}
+            </span>
+          </div>
+          <div class="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100 overflow-x-auto">
+            ${escapeHtml(p.path_text)}
+          </div>
+          <div class="text-[11px] text-slate-500">
+            Source Docs: ${p.source_doc_ids.map((d) => `<code>${escapeHtml(d)}</code>`).join(", ")}
+          </div>
+        </div>`
+        )
+        .join("")
+    : renderEmptyState({
+        title: "No Knowledge Graph Paths Used",
+        description:
+          res.routed_strategy === "vector_only"
+            ? "Baseline vector_only strategy intentionally bypasses knowledge graph traversal."
+            : "No matching entity paths were found within the configured hop limit.",
+      });
+
+  const citList = document.getElementById("query-citations-list");
+  citList.innerHTML = (res.citations || []).length
+    ? res.citations
+        .map(
+          (c) => `
+        <div class="surface-subcard space-y-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <strong class="text-xs font-bold text-slate-900 dark:text-slate-100">
+              [${escapeHtml(c.citation_id)}] ${escapeHtml(c.filename)} (p.${c.page_number} • §${escapeHtml(c.section_title)})
+            </strong>
+            <span class="badge-neutral font-mono">${escapeHtml(c.retrieval_source)} • ${c.relevance_score}</span>
+          </div>
+          <p class="text-xs text-slate-600 dark:text-slate-300 italic leading-relaxed">"${escapeHtml(c.evidence_quote)}"</p>
+          <div class="text-[11px] font-mono text-slate-500">Chunk ID: ${escapeHtml(c.chunk_id)}</div>
+        </div>`
+        )
+        .join("")
+    : renderEmptyState({
+        title: "No Supporting Text Chunks",
+        description: "No chunks met the relevance threshold in your tenant scope.",
+      });
+}
+
+async function loadQueryWorkspaceContext() {
+  await Promise.all([loadQueryDocScopeOptions(), loadQueryHistory()]);
+}
+
+async function loadQueryDocScopeOptions() {
+  const box = document.getElementById("query-doc-checkboxes");
+  const summaryEl = document.getElementById("query-scope-summary");
+  if (!box) return;
+  try {
+    const docs = await apiFetch("/api/documents");
+    state.documentsCache = docs;
+    if (!docs.length) {
+      box.innerHTML = `<span class="text-slate-500">No authorized documents indexed yet.</span>`;
+      if (summaryEl) summaryEl.textContent = "No Docs";
+      return;
+    }
+    box.innerHTML = docs
+      .map(
+        (d) => `
+      <label class="inline-flex items-center gap-2 p-1.5 rounded hover:bg-slate-100 dark:hover:bg-slate-900 cursor-pointer truncate">
+        <input type="checkbox" class="query-scope-doc-cb rounded border-slate-300 text-brand-600 focus:ring-brand-500" value="${escapeHtml(d.doc_id)}" />
+        <span class="truncate" title="${escapeHtml(d.filename)}">${escapeHtml(d.filename)}</span>
+      </label>`
+      )
+      .join("");
+    if (summaryEl) summaryEl.textContent = `All Authorized Docs (${docs.length})`;
+  } catch (_) {}
+}
+
+async function loadQueryHistory() {
+  const box = document.getElementById("query-history-list");
+  if (!box) return;
+  try {
+    const rows = await apiFetch("/api/query/history?limit=15");
+    if (!rows.length) {
+      box.innerHTML = renderEmptyState({
+        title: "No Saved Queries Yet",
+        description: "Run an analytical query above; grounded snapshots will appear here for instant replay.",
+      });
+      return;
+    }
+    box.innerHTML = rows
+      .map(
+        (h) => `
+      <div class="surface-subcard flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0 flex-1 space-y-0.5">
+          <div class="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate" title="${escapeHtml(h.question)}">
+            ${escapeHtml(h.question)}
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 font-mono">
+            <span class="badge-brand text-[10px]">${escapeHtml(h.routed_strategy)}</span>
+            <span>${h.citation_count} cit • ${h.graph_path_count} paths • ${h.latency_ms} ms</span>
+            <span>${formatTimestamp(h.created_at)}</span>
+          </div>
+        </div>
+        <button type="button" class="btn-outline btn-xs shrink-0" data-replay-query-id="${escapeHtml(h.query_id)}" ${
+          !h.has_snapshot ? "disabled title='Legacy query without saved snapshot'" : ""
+        }>
+          ${h.has_snapshot ? "Replay" : "No Snapshot"}
+        </button>
+      </div>`
+      )
+      .join("");
+  } catch (err) {
+    box.innerHTML = renderErrorState(err.message);
+  }
+}
+
+async function replaySavedQuery(queryId) {
+  try {
+    const snapshot = await apiFetch(`/api/query/history/${encodeURIComponent(queryId)}`);
+    const qInput = document.getElementById("query-input");
+    if (qInput && snapshot.question) qInput.value = snapshot.question;
+    renderQueryResponse(snapshot, true);
+    document.getElementById("query-result-container")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    showBanner(`Replayed saved grounded response (${queryId}).`, "info");
+  } catch (err) {
+    showBanner(`Cannot replay query: ${err.message}`, "error");
+  }
+}
+
 async function runQuery(e) {
   e.preventDefault();
   const question = document.getElementById("query-input").value.trim();
@@ -1407,95 +1594,32 @@ async function runQuery(e) {
   const strategy = document.getElementById("query-strategy").value;
   const maxHops = parseInt(document.getElementById("query-hops").value, 10);
   const includeInferred = document.getElementById("query-inferred").checked;
+  const selectedDocIds = Array.from(document.querySelectorAll(".query-scope-doc-cb:checked")).map(
+    (cb) => cb.value
+  );
   const btn = document.getElementById("btn-run-query");
 
   btn.disabled = true;
   btn.textContent = "Synthesizing Grounded Response...";
 
   try {
+    const bodyPayload = {
+      question,
+      strategy,
+      max_hops: maxHops,
+      include_inferred: includeInferred,
+      top_k_chunks: 6,
+    };
+    if (selectedDocIds.length > 0) {
+      bodyPayload.doc_ids = selectedDocIds;
+    }
     const res = await apiFetch("/api/query", {
       method: "POST",
-      body: JSON.stringify({
-        question,
-        strategy,
-        max_hops: maxHops,
-        include_inferred: includeInferred,
-        top_k_chunks: 6,
-      }),
+      body: JSON.stringify(bodyPayload),
     });
 
-    state.lastQueryResult = res;
-    const cv = res.citation_verification || {};
-    const cvRefs = Array.isArray(cv.cited_references) ? cv.cited_references : [];
-    const cvVerified = Array.isArray(cv.verified_citations) ? cv.verified_citations : [];
-    const cvUnverified = Array.isArray(cv.unverified_citations) ? cv.unverified_citations : [];
-    const cvBadge = cvRefs.length
-      ? `<span class="${cvUnverified.length ? "badge-warning" : "badge-success"} font-mono" title="Live answer reference grounding check">Refs: ${cvVerified.length}/${cvRefs.length} verified</span>`
-      : "";
-
-    document.getElementById("query-result-container").classList.remove("hidden");
-    document.getElementById("query-telemetry-badges").innerHTML = `
-      <span class="badge-brand font-mono">Routed: ${escapeHtml(res.routed_strategy)}</span>
-      ${renderStatusBadge(res.abstained ? "Abstained" : "Grounded")}
-      ${cvBadge}
-      <span class="badge-neutral font-mono">${res.latency_ms} ms</span>
-    `;
-    document.getElementById("query-explanation").textContent = res.retrieval_explanation;
-    document.getElementById("query-answer-box").innerHTML = renderStructuredGroundedAnswer(
-      res.answer,
-      res.abstained
-    );
-
-    const pathsList = document.getElementById("query-paths-list");
-    pathsList.innerHTML = res.graph_paths.length
-      ? res.graph_paths
-          .map(
-            (p) => `
-          <div class="surface-subcard space-y-2">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <code class="badge-brand font-mono">${escapeHtml(p.path_id)}</code>
-              <span class="${p.has_inferred_edge ? "badge-purple" : "badge-success"}">
-                ${p.has_inferred_edge ? "Contains Inferred Edge" : "Explicitly Stated Path"} • Conf: ${p.min_confidence}
-              </span>
-            </div>
-            <div class="p-2 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100 overflow-x-auto">
-              ${escapeHtml(p.path_text)}
-            </div>
-            <div class="text-[11px] text-slate-500">
-              Source Docs: ${p.source_doc_ids.map((d) => `<code>${escapeHtml(d)}</code>`).join(", ")}
-            </div>
-          </div>`
-          )
-          .join("")
-      : renderEmptyState({
-          title: "No Knowledge Graph Paths Used",
-          description:
-            res.routed_strategy === "vector_only"
-              ? "Baseline vector_only strategy intentionally bypasses knowledge graph traversal."
-              : "No matching entity paths were found within the configured hop limit.",
-        });
-
-    const citList = document.getElementById("query-citations-list");
-    citList.innerHTML = res.citations.length
-      ? res.citations
-          .map(
-            (c) => `
-          <div class="surface-subcard space-y-1.5">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <strong class="text-xs font-bold text-slate-900 dark:text-slate-100">
-                [${escapeHtml(c.citation_id)}] ${escapeHtml(c.filename)} (p.${c.page_number} • §${escapeHtml(c.section_title)})
-              </strong>
-              <span class="badge-neutral font-mono">${escapeHtml(c.retrieval_source)} • ${c.relevance_score}</span>
-            </div>
-            <p class="text-xs text-slate-600 dark:text-slate-300 italic leading-relaxed">"${escapeHtml(c.evidence_quote)}"</p>
-            <div class="text-[11px] font-mono text-slate-500">Chunk ID: ${escapeHtml(c.chunk_id)}</div>
-          </div>`
-          )
-          .join("")
-      : renderEmptyState({
-          title: "No Supporting Text Chunks",
-          description: "No chunks met the relevance threshold in your tenant scope.",
-        });
+    renderQueryResponse(res, false);
+    loadQueryHistory();
   } catch (err) {
     showBanner(`Query execution failed: ${err.message}`, "error");
   } finally {
@@ -2326,6 +2450,7 @@ function switchTab(tabName, updateHash = true) {
   if (validTab === "overview") loadOverview();
   if (validTab === "documents") loadDocuments();
   if (validTab === "explorer") loadGraphExplorer();
+  if (validTab === "query") loadQueryWorkspaceContext();
   if (validTab === "evaluation") renderInitialEvaluationState();
   if (validTab === "jobs") loadJobsAndLogs();
   if (validTab === "users") loadUsersAndAuditLogs();
@@ -2703,6 +2828,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (jumpEntityBtn && jumpEntityBtn.dataset.jumpEntity) {
       document.getElementById("doc-entities-modal")?.classList.add("hidden");
       jumpToEntityInExplorer(jumpEntityBtn.dataset.jumpEntity);
+    }
+
+    const replayBtn = e.target.closest("[data-replay-query-id]");
+    if (replayBtn && replayBtn.dataset.replayQueryId) {
+      replaySavedQuery(replayBtn.dataset.replayQueryId);
     }
   });
 
@@ -3315,6 +3445,20 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   });
   document.getElementById("query-form")?.addEventListener("submit", runQuery);
+  document.getElementById("query-input")?.addEventListener("keydown", (evt) => {
+    if ((evt.ctrlKey || evt.metaKey) && evt.key === "Enter") {
+      evt.preventDefault();
+      document.getElementById("query-form")?.requestSubmit();
+    }
+  });
+  document.getElementById("query-doc-checkboxes")?.addEventListener("change", () => {
+    const selected = document.querySelectorAll(".query-scope-doc-cb:checked").length;
+    const total = document.querySelectorAll(".query-scope-doc-cb").length;
+    const summaryEl = document.getElementById("query-scope-summary");
+    if (summaryEl) {
+      summaryEl.textContent = selected > 0 ? `${selected} Selected Doc(s)` : `All Authorized Docs (${total})`;
+    }
+  });
 
   // Evaluation benchmark
   document.getElementById("btn-run-eval")?.addEventListener("click", runEvaluationSuite);

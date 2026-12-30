@@ -562,9 +562,22 @@
 
         <form id="query-form" class="space-y-4">
           <div>
-            <label for="query-input" class="form-label">Analytical Question</label>
+            <div class="flex items-center justify-between">
+              <label for="query-input" class="form-label">Analytical Question</label>
+              <span class="text-[11px] text-slate-500">Press <kbd class="kbd-chip">Ctrl+Enter</kbd> to submit</span>
+            </div>
             <textarea id="query-input" rows="3" required placeholder="Ask a multi-hop, temporal, regulatory, or global thematic question across your documents..." class="form-input"></textarea>
           </div>
+
+          <details id="query-doc-scope-container" class="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 px-3.5 py-2.5 text-xs">
+            <summary class="flex items-center justify-between cursor-pointer font-semibold text-slate-700 dark:text-slate-300 select-none">
+              <span>Document Scope Filter (Optional)</span>
+              <span id="query-scope-summary" class="badge-neutral text-[10px]">All Authorized Docs</span>
+            </summary>
+            <div id="query-doc-checkboxes" class="mt-2.5 pt-2.5 border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              <span class="text-slate-500">Loading authorized documents...</span>
+            </div>
+          </details>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
             <div>
@@ -619,6 +632,8 @@
 
           <div id="query-explanation" class="rounded-lg bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 px-3.5 py-2 text-xs text-emerald-900 dark:text-emerald-200 font-medium"></div>
 
+          <div id="query-alerts-box" class="hidden space-y-2"></div>
+
           <div id="query-answer-box"></div>
         </div>
 
@@ -639,6 +654,20 @@
             <div id="query-citations-list" class="space-y-3"></div>
           </div>
         </div>
+      </div>
+
+      <!-- Recent Query History & Instant Replay -->
+      <div class="surface-card p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-bold text-slate-900 dark:text-slate-100">Recent Query History &amp; Instant Replay</h3>
+            <p class="text-xs text-slate-500 dark:text-slate-400">
+              Click any saved query to reload its verified answer, citations, and graph paths with live ACL validation.
+            </p>
+          </div>
+          <span class="badge-neutral">Persistent Snapshots</span>
+        </div>
+        <div id="query-history-list" class="space-y-2"></div>
       </div>
     </section>
 
