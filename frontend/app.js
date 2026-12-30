@@ -1323,6 +1323,14 @@ function renderNodeInspector(node) {
         ${node.aliases.length ? escapeHtml(node.aliases.join(", ")) : "None"}
       </p>
       <p class="text-xs text-slate-600 dark:text-slate-400">${escapeHtml(node.description)}</p>
+      <div class="flex flex-wrap items-center gap-2 pt-1.5 border-t border-slate-200/70 dark:border-slate-800">
+        <button type="button" class="btn-outline btn-xs" data-set-path-src="${escapeHtml(node.entity_id)}" data-entity-label="${escapeHtml(node.canonical_name)}">
+          Set as Path Source
+        </button>
+        <button type="button" class="btn-outline btn-xs" data-set-path-tgt="${escapeHtml(node.entity_id)}" data-entity-label="${escapeHtml(node.canonical_name)}">
+          Set as Path Target
+        </button>
+      </div>
     </div>
 
     <div class="space-y-2">
@@ -1642,117 +1650,186 @@ function renderInitialEvaluationState() {
   });
 }
 
-async function runEvaluationSuite() {
-  const btn = document.getElementById("btn-run-eval");
+function renderEvaluationReport(res) {
   const container = document.getElementById("eval-results-container");
-  btn.disabled = true;
-  btn.textContent = "Running 6-Question Benchmark...";
+  if (!container) return;
+  container.dataset.loaded = "true";
+  const v = res.vector_only_summary;
+  const g = res.hybrid_graphrag_summary;
+  const deltas = res.summary_deltas || {
+    fact_recall_delta: g.avg_fact_recall - v.avg_fact_recall,
+    citation_accuracy_delta: g.avg_citation_accuracy - v.avg_citation_accuracy,
+    multi_doc_coverage_delta: g.avg_multi_doc_coverage - v.avg_multi_doc_coverage,
+  };
+  const fmtDelta = (val) => {
+    const pct = (Number(val || 0) * 100).toFixed(1);
+    const sign = Number(val || 0) >= 0 ? "+" : "";
+    const cls = Number(val || 0) >= 0 ? "badge-success" : "badge-warning";
+    return `<span class="${cls} font-mono text-[10px]">${sign}${pct}%</span>`;
+  };
+  const barMetrics = [
+    { label: "Avg Fact Recall", vec: v.avg_fact_recall, hyb: g.avg_fact_recall, delta: deltas.fact_recall_delta },
+    { label: "Citation Accuracy", vec: v.avg_citation_accuracy, hyb: g.avg_citation_accuracy, delta: deltas.citation_accuracy_delta },
+    { label: "Multi-Doc Coverage", vec: v.avg_multi_doc_coverage, hyb: g.avg_multi_doc_coverage, delta: deltas.multi_doc_coverage_delta },
+  ];
+
+  container.innerHTML = `
+    <div class="space-y-6 mt-2">
+      <div class="rounded-xl border border-brand-200 dark:border-brand-800/80 bg-brand-50/70 dark:bg-brand-950/40 p-4 text-xs sm:text-sm text-brand-950 dark:text-brand-200 leading-relaxed">
+        <strong class="font-bold block mb-1">Verified Trade-off Summary (${escapeHtml(res.dataset_label)})</strong>
+        ${escapeHtml(res.tradeoff_analysis)}
+      </div>
+
+      <div class="surface-subcard space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h4 class="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">Visual Side-by-Side Comparison</h4>
+          <div class="flex items-center gap-3 text-[11px] text-slate-500">
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-slate-400"></span>Vector-Only</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>Hybrid GraphRAG</span>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          ${barMetrics
+            .map((m) => {
+              const vPct = Math.round((m.vec || 0) * 100);
+              const gPct = Math.round((m.hyb || 0) * 100);
+              return `
+            <div class="space-y-1.5 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-slate-800 dark:text-slate-200">${escapeHtml(m.label)}</span>
+                ${fmtDelta(m.delta)}
+              </div>
+              <div class="space-y-1">
+                <div class="flex items-center gap-2">
+                  <div class="eval-bar-track flex-1"><div class="eval-bar-fill bg-slate-400" style="width:${vPct}%"></div></div>
+                  <span class="font-mono text-[10px] w-9 text-right">${vPct}%</span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <div class="eval-bar-track flex-1"><div class="eval-bar-fill bg-emerald-500" style="width:${gPct}%"></div></div>
+                  <span class="font-mono text-[10px] font-bold text-emerald-600 dark:text-emerald-400 w-9 text-right">${gPct}%</span>
+                </div>
+              </div>
+            </div>`;
+            })
+            .join("")}
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="surface-subcard space-y-2.5">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-bold text-slate-900 dark:text-slate-100">Baseline: Conventional Vector-Only RAG</h4>
+            <span class="badge-neutral">vector_only</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2 text-xs">
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Avg Fact Recall</span>
+              <strong class="text-lg font-bold">${(v.avg_fact_recall * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Citation Accuracy</span>
+              <strong class="text-lg font-bold">${(v.avg_citation_accuracy * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Multi-Doc Coverage</span>
+              <strong class="text-lg font-bold">${(v.avg_multi_doc_coverage * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Avg Query Latency</span>
+              <strong class="text-lg font-bold">${v.avg_latency_ms} ms</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="surface-subcard space-y-2.5 border-brand-300 dark:border-brand-800">
+          <div class="flex items-center justify-between">
+            <h4 class="text-sm font-bold text-slate-900 dark:text-slate-100">Automated Hybrid GraphRAG</h4>
+            <span class="badge-brand">hybrid (Vector+BM25+KG+Comm)</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2 text-xs">
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Avg Fact Recall</span>
+              <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_fact_recall * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Citation Accuracy</span>
+              <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_citation_accuracy * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Multi-Doc Coverage</span>
+              <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_multi_doc_coverage * 100).toFixed(1)}%</strong>
+            </div>
+            <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <span class="text-slate-500 block">Avg Query Latency</span>
+              <strong class="text-lg font-bold">${g.avg_latency_ms} ms</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Question ID &amp; Category</th>
+              <th>Benchmark Question</th>
+              <th>Vector-Only Recall</th>
+              <th>Hybrid GraphRAG Recall</th>
+              <th>KG Paths</th>
+              <th>Latency (Vec / KG)</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${res.comparisons
+              .map(
+                (c) => `
+              <tr>
+                <td>
+                  <code class="font-mono text-xs font-semibold">${escapeHtml(c.question_id)}</code>
+                  <div class="mt-1"><span class="badge-neutral">${escapeHtml(c.category)}</span></div>
+                </td>
+                <td class="text-xs max-w-md">${escapeHtml(c.question)}</td>
+                <td class="font-mono">${(c.vector_only.fact_recall * 100).toFixed(0)}%</td>
+                <td class="font-mono font-bold text-emerald-600 dark:text-emerald-400">${(c.hybrid_graphrag.fact_recall * 100).toFixed(0)}%</td>
+                <td class="font-mono text-xs">${c.hybrid_graphrag.graph_path_count} paths</td>
+                <td class="font-mono text-xs whitespace-nowrap">${c.vector_only.latency_ms} ms / ${c.hybrid_graphrag.latency_ms} ms</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+async function runEvaluationSuite(customPayload = null) {
+  const btn = document.getElementById("btn-run-eval");
+  const customBtn = document.getElementById("btn-run-custom-eval");
+  const container = document.getElementById("eval-results-container");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Running Benchmark...";
+  }
+  if (customBtn) customBtn.disabled = true;
   container.innerHTML = renderLoadingSkeleton(4);
 
   try {
-    const res = await apiFetch("/api/evaluation/run", { method: "POST" });
-    container.dataset.loaded = "true";
-    const v = res.vector_only_summary;
-    const g = res.hybrid_graphrag_summary;
-
-    container.innerHTML = `
-      <div class="space-y-6 mt-2">
-        <div class="rounded-xl border border-brand-200 dark:border-brand-800/80 bg-brand-50/70 dark:bg-brand-950/40 p-4 text-xs sm:text-sm text-brand-950 dark:text-brand-200 leading-relaxed">
-          <strong class="font-bold block mb-1">Verified Trade-off Summary (${escapeHtml(res.dataset_label)})</strong>
-          ${escapeHtml(res.tradeoff_analysis)}
-        </div>
-
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div class="surface-subcard space-y-2.5">
-            <div class="flex items-center justify-between">
-              <h4 class="text-sm font-bold text-slate-900 dark:text-slate-100">Baseline: Conventional Vector-Only RAG</h4>
-              <span class="badge-neutral">vector_only</span>
-            </div>
-            <div class="grid grid-cols-2 gap-2 text-xs">
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Avg Fact Recall</span>
-                <strong class="text-lg font-bold">${(v.avg_fact_recall * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Citation Accuracy</span>
-                <strong class="text-lg font-bold">${(v.avg_citation_accuracy * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Multi-Doc Coverage</span>
-                <strong class="text-lg font-bold">${(v.avg_multi_doc_coverage * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Avg Query Latency</span>
-                <strong class="text-lg font-bold">${v.avg_latency_ms} ms</strong>
-              </div>
-            </div>
-          </div>
-
-          <div class="surface-subcard space-y-2.5 border-brand-300 dark:border-brand-800">
-            <div class="flex items-center justify-between">
-              <h4 class="text-sm font-bold text-slate-900 dark:text-slate-100">Automated Hybrid GraphRAG</h4>
-              <span class="badge-brand">hybrid (Vector+BM25+KG+Comm)</span>
-            </div>
-            <div class="grid grid-cols-2 gap-2 text-xs">
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Avg Fact Recall</span>
-                <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_fact_recall * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Citation Accuracy</span>
-                <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_citation_accuracy * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Multi-Doc Coverage</span>
-                <strong class="text-lg font-bold text-emerald-600 dark:text-emerald-400">${(g.avg_multi_doc_coverage * 100).toFixed(1)}%</strong>
-              </div>
-              <div class="p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <span class="text-slate-500 block">Avg Query Latency</span>
-                <strong class="text-lg font-bold">${g.avg_latency_ms} ms</strong>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Question ID &amp; Category</th>
-                <th>Benchmark Question</th>
-                <th>Vector-Only Recall</th>
-                <th>Hybrid GraphRAG Recall</th>
-                <th>KG Paths</th>
-                <th>Latency (Vec / KG)</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${res.comparisons
-                .map(
-                  (c) => `
-                <tr>
-                  <td>
-                    <code class="font-mono text-xs font-semibold">${escapeHtml(c.question_id)}</code>
-                    <div class="mt-1"><span class="badge-neutral">${escapeHtml(c.category)}</span></div>
-                  </td>
-                  <td class="text-xs max-w-md">${escapeHtml(c.question)}</td>
-                  <td class="font-mono">${(c.vector_only.fact_recall * 100).toFixed(0)}%</td>
-                  <td class="font-mono font-bold text-emerald-600 dark:text-emerald-400">${(c.hybrid_graphrag.fact_recall * 100).toFixed(0)}%</td>
-                  <td class="font-mono text-xs">${c.hybrid_graphrag.graph_path_count} paths</td>
-                  <td class="font-mono text-xs whitespace-nowrap">${c.vector_only.latency_ms} ms / ${c.hybrid_graphrag.latency_ms} ms</td>
-                </tr>`
-                )
-                .join("")}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `;
+    const fetchOpts = { method: "POST" };
+    if (customPayload) {
+      fetchOpts.body = JSON.stringify(customPayload);
+    }
+    const res = await apiFetch("/api/evaluation/run", fetchOpts);
+    renderEvaluationReport(res);
   } catch (err) {
     container.innerHTML = renderErrorState(err.message);
   } finally {
-    btn.disabled = state.principal?.role === "viewer";
-    btn.textContent = "Run Live Benchmark Suite";
+    const canWrite = state.principal?.role === "admin" || state.principal?.role === "analyst";
+    if (btn) {
+      btn.disabled = !canWrite;
+      btn.textContent = "Run Live Benchmark Suite";
+    }
+    if (customBtn) customBtn.disabled = !canWrite;
   }
 }
 
@@ -2834,6 +2911,24 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (replayBtn && replayBtn.dataset.replayQueryId) {
       replaySavedQuery(replayBtn.dataset.replayQueryId);
     }
+
+    const setSrcBtn = e.target.closest("[data-set-path-src]");
+    if (setSrcBtn && setSrcBtn.dataset.setPathSrc) {
+      const sel = document.getElementById("path-source-select");
+      if (sel) {
+        sel.value = setSrcBtn.dataset.setPathSrc;
+        showBanner(`Path Finder Source set to '${setSrcBtn.dataset.entityLabel || setSrcBtn.dataset.setPathSrc}'.`, "info");
+      }
+    }
+
+    const setTgtBtn = e.target.closest("[data-set-path-tgt]");
+    if (setTgtBtn && setTgtBtn.dataset.setPathTgt) {
+      const sel = document.getElementById("path-target-select");
+      if (sel) {
+        sel.value = setTgtBtn.dataset.setPathTgt;
+        showBanner(`Path Finder Target set to '${setTgtBtn.dataset.entityLabel || setTgtBtn.dataset.setPathTgt}'.`, "info");
+      }
+    }
   });
 
   // Login, Password Toggle, Logout & Session Controls
@@ -3370,6 +3465,13 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   document.getElementById("btn-export-graph-json")?.addEventListener("click", () => exportActiveSubgraph("json"));
   document.getElementById("btn-export-graph-md")?.addEventListener("click", () => exportActiveSubgraph("markdown"));
+  document.getElementById("btn-download-svg")?.addEventListener("click", () => {
+    const svg = document.getElementById("graph-svg");
+    if (!svg) return;
+    const serialized = new window.XMLSerializer().serializeToString(svg);
+    triggerFileDownload("knowledge-graph.svg", serialized, "image/svg+xml;charset=utf-8");
+    showBanner("Downloaded SVG knowledge graph vector graphic.", "success");
+  });
   document.getElementById("btn-export-qa-json")?.addEventListener("click", () => exportLastQuery("json"));
   document.getElementById("btn-export-qa-md")?.addEventListener("click", () => exportLastQuery("markdown"));
 
@@ -3461,7 +3563,32 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   // Evaluation benchmark
-  document.getElementById("btn-run-eval")?.addEventListener("click", runEvaluationSuite);
+  document.getElementById("btn-run-eval")?.addEventListener("click", () => runEvaluationSuite(null));
+  document.getElementById("custom-eval-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = document.getElementById("custom-eval-question")?.value.trim() || "";
+    const factsRaw = document.getElementById("custom-eval-facts")?.value || "";
+    const shouldAbstain = Boolean(document.getElementById("custom-eval-abstain")?.checked);
+    const expectedFacts = factsRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (q.length < 5) {
+      showBanner("Please enter a benchmark question (at least 5 characters).", "error");
+      return;
+    }
+    runEvaluationSuite({
+      dataset_label: "Custom Workspace Benchmark",
+      questions: [
+        {
+          question: q,
+          expected_facts: expectedFacts,
+          should_abstain: shouldAbstain,
+          category: shouldAbstain ? "custom_abstention" : "custom_query",
+        },
+      ],
+    });
+  });
 
   // Configuration update form
   document.getElementById("config-form")?.addEventListener("submit", async (e) => {

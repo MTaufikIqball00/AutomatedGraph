@@ -476,6 +476,7 @@
             <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Graph viewport and export controls">
               <button type="button" id="btn-export-graph-json" class="btn-outline btn-xs" title="Download visible subgraph as JSON">Export JSON</button>
               <button type="button" id="btn-export-graph-md" class="btn-outline btn-xs" title="Download visible subgraph &amp; provenance as Markdown">Export MD</button>
+              <button type="button" id="btn-download-svg" class="btn-outline btn-xs" title="Download rendered SVG graph graphic">Download SVG</button>
               <button type="button" id="btn-zoom-in" class="btn-outline btn-xs" aria-label="Zoom in graph">+</button>
               <button type="button" id="btn-zoom-out" class="btn-outline btn-xs" aria-label="Zoom out graph">−</button>
               <button type="button" id="btn-zoom-reset" class="btn-outline btn-xs">Reset View</button>
@@ -687,6 +688,34 @@
             Run Live Benchmark Suite
           </button>
         </div>
+
+        <details class="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 text-xs">
+          <summary class="cursor-pointer font-semibold text-slate-800 dark:text-slate-200 flex items-center justify-between select-none">
+            <span>Custom Benchmark Builder — Test Your Own Documents</span>
+            <span class="badge-brand text-[10px]">Vector-Only vs Hybrid</span>
+          </summary>
+          <form id="custom-eval-form" class="mt-3 pt-3 border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+            <div class="lg:col-span-5">
+              <label for="custom-eval-question" class="form-label">Benchmark Question</label>
+              <input type="text" id="custom-eval-question" required minlength="5" maxlength="1000" placeholder="e.g., How does Service A depend on Database B?" class="form-input text-xs" />
+            </div>
+            <div class="lg:col-span-4">
+              <label for="custom-eval-facts" class="form-label">Expected Facts (Comma-Separated)</label>
+              <input type="text" id="custom-eval-facts" placeholder="e.g., Service A, Database B, 99.9%" class="form-input text-xs" />
+            </div>
+            <div class="lg:col-span-1 pb-2">
+              <label class="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300 font-medium">
+                <input type="checkbox" id="custom-eval-abstain" class="rounded border-slate-300 text-brand-600 focus:ring-brand-500" />
+                <span>Abstain?</span>
+              </label>
+            </div>
+            <div class="lg:col-span-2">
+              <button type="submit" id="btn-run-custom-eval" class="btn-secondary w-full text-xs py-2">
+                Run Custom Eval
+              </button>
+            </div>
+          </form>
+        </details>
 
         <div id="eval-results-container"></div>
       </div>
