@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v3.4.17-38B2AC.svg?logo=tailwind-css&logoColor=white)](https://tailwindcss.com/)
-[![Tests](https://img.shields.io/badge/Tests-31%2F31%20Passed-success.svg?logo=pytest&logoColor=white)](https://docs.pytest.org/)
+[![Tests](https://img.shields.io/badge/Tests-36%2F36%20Passed-success.svg?logo=pytest&logoColor=white)](https://docs.pytest.org/)
 [![Security](https://img.shields.io/badge/Security-RBAC%20%7C%20Document%20ACL%20%7C%20CSRF-indigo.svg)](https://owasp.org/)
 [![License](https://img.shields.io/badge/License-MIT-amber.svg)](LICENSE)
 
@@ -40,7 +40,7 @@ Dengan menyatukan **parsing dokumen sadar-struktur (*structure-aware*)**, **prop
 
 ## 🖼️ Tampilan Antarmuka & Tangkapan Layar
 
-Platform ini dilengkapi antarmuka web enterprise modern yang dibangun dengan Tailwind CSS v3, mendukung eksplorasi knowledge graph SVG interaktif, tanya-jawab berbasis sitasi & ekspor laporan, manajemen kunci API dinamis per tenant, pustaka dokumen dengan kontrol akses granular, dan tolok ukur (*benchmark*) evaluasi secara langsung.
+Platform ini dilengkapi antarmuka web enterprise modern yang dibangun dengan Tailwind CSS v3, dilengkapi **Command Palette (`Ctrl+K`)**, eksplorasi knowledge graph SVG interaktif & unduh vektor SVG, analitik topologi graf (*centrality hubs*), upload drag-and-drop + re-index per dokumen, riwayat query persisten (*instant replay*), manajemen kunci API dinamis, serta **Custom Benchmark Builder**.
 
 ### 1. Penjelajah Knowledge Graph & Resolusi Entitas
 *Memvisualisasikan entitas dan relasi properti pada kanvas SVG interaktif (curved parallel/self-loop paths, zoom-to-cursor, 1-hop/2-hop focus mode, 10-type legend), lengkap dengan Multi-Hop Path Finder, panel inspeksi kutipan bukti verbatim, tombol Export JSON/Markdown, serta alur review resolusi entitas ambigu (`uncertain_matches`).*
@@ -104,7 +104,7 @@ flowchart TD
 ### 1. Ingesti Multi-Format Sadar-Struktur & Antrean Latar Belakang (`backend/ingestion.py`, `backend/pipeline.py`)
 - Mendukung `.md`, `.txt`, `.pdf` (via `pypdf`, dengan batas keamanan halaman), `.json`, dan `.csv`.
 - Validasi keamanan MIME type, batas ukuran upload (`MAX_UPLOAD_SIZE_BYTES`), pengecekan null-byte, pembacaan streaming terikat ukuran, dan penjagaan kepemilikan `doc_id` saat re-upload.
-- Mendukung mode sinkron maupun antrean asinkron (`?async_mode=true` → `HTTP 202` + `GET /api/jobs/{job_id}`) dengan lock per dokumen serta *startup recovery* otomatis bila ada job tertinggal.
+- Mendukung mode sinkron maupun antrean asinkron (`?async_mode=true` → `HTTP 202` + `GET /api/jobs/{job_id}`) dengan lock per dokumen, drag-and-drop dropzone, tombol **Re-index** (`POST /api/documents/{doc_id}/reindex`), inspeksi entitas per dokumen (`GET /api/documents/{doc_id}/entities`), serta *startup recovery* otomatis bila ada job tertinggal.
 
 ### 2. Ekstraksi Bilingual ID+EN Tervalidasi Skema & Provenance (`backend/extraction.py`, `backend/nlp_multilingual.py`)
 - Validasi 10 tipe `EntityType`: `ORGANIZATION`, `PERSON`, `SYSTEM`, `EVENT`, `LOCATION`, `METRIC`, `POLICY`, `TECHNOLOGY`, `CONCEPT`, `DATE`.
@@ -118,11 +118,11 @@ flowchart TD
 ### 4. Property Graph ACID, SVG Renderer & Multi-Hop Path Finder (`backend/graph_store.py`, `frontend/graph-renderer.js`)
 - Persistensi relasional SQLite + WAL + `PRAGMA busy_timeout` yang tersinkronisasi dengan `networkx.MultiDiGraph` beserta *tenant-scoped versioned graph cache* (`_CACHE_LOCK`).
 - Menjalankan algoritma `networkx.algorithms.community.greedy_modularity_communities` untuk menghasilkan ringkasan tematik komunitas global.
-- Visualisasi SVG interaktif: jalur paralel lengkung (*quadratic Bezier*), *self-loop*, pan/zoom mengikuti kursor, mode fokus 1-Hop/2-Hop, filter 10 tipe entitas, **Multi-Hop Path Finder** (memungkinkan klik multi-jalur alternatif), serta ekspor subgraf ke **JSON** dan **Markdown** (`GET /api/graph/export`).
+- Visualisasi SVG interaktif: jalur paralel lengkung (*quadratic Bezier*), *self-loop*, pan/zoom mengikuti kursor, mode fokus 1-Hop/2-Hop, filter 10 tipe entitas, **Multi-Hop Path Finder** (dengan pintasan *Set as Path Source/Target* di inspector), analitik topologi (`GET /api/graph/analytics`), unduh graf vektor SVG, serta ekspor subgraf ke **JSON** dan **Markdown** (`GET /api/graph/export`).
 
 ### 5. Retrieval Hibrida, Live Citation Verification & Export QA (`backend/retrieval.py`, `backend/generation.py`)
 - Strategi `auto`, `hybrid`, `local`, `global`, dan baseline `vector_only`.
-- Setiap respons query menyertakan `citation_verification` yang memeriksa kecocokan setiap `[cit-XX]` dan `[pth-XX]` pada jawaban terhadap bukti terambil, mendeteksi kontradiksi metrik (misalnya `SLA` vs `RTO` vs `MTTR`), serta menyediakan ekspor laporan QA ke **JSON** dan **Markdown**.
+- Setiap respons query menyertakan `citation_verification` yang memeriksa kecocokan setiap `[cit-XX]` dan `[pth-XX]` pada jawaban terhadap bukti terambil, mendeteksi kontradiksi metrik (misalnya `SLA` vs `RTO` vs `MTTR`), mendukung filter cakupan dokumen (*Document Scope Picker*), riwayat query persisten dengan *instant replay* bervalidasi ACL (`GET /api/query/history`), serta ekspor laporan QA ke **JSON** dan **Markdown**.
 
 ### 6. Autentikasi Enterprise, RBAC, Dynamic API Keys & ACL Dokumen (`backend/auth.py`, `backend/security.py`)
 - **Hashing Password PBKDF2-HMAC-SHA256** (310.000 iterasi + salt kriptografis 16-byte) dengan comparison constant-time anti-timing attack.
@@ -235,9 +235,12 @@ Seluruh endpoint terproteksi memerlukan cookie sesi `HttpOnly` yang valid (diser
 | `POST` | `/api/documents/upload` | Ingesti file baru (`?async_mode=true` mengembalikan `202` + `job_id`) | `admin` / `analyst` |
 | `POST` | `/api/documents/load-demo-fixtures` | Memuat 3 korpus sampel dokumen enterprise | `admin` / `analyst` |
 | `GET` | `/api/documents/{doc_id}/chunks` | Daftar chunk teks terstruktur untuk suatu dokumen terotorisasi | `documents:read` |
+| `GET` | `/api/documents/{doc_id}/entities` | Daftar entitas kanonikal & jumlah mention yang diekstrak dari dokumen | `documents:read` + `graph:read` |
+| `POST` | `/api/documents/{doc_id}/reindex` | Menjalankan ulang ekstraksi & pengindeksan dokumen dengan preservasi ACL | `admin` / owner |
 | `PUT` | `/api/documents/{doc_id}/acl` | Memperbarui visibilitas (`tenant`/`restricted`/`private`) & ACL | `admin` / owner |
 | `DELETE` | `/api/documents/{doc_id}` | Menghapus dokumen, chunk, dan node graf yatim secara kaskade | `admin` / owner |
 | `GET` | `/api/graph/subgraph` | Mengambil subgraf entitas & relasi terfilter ACL dokumen | `graph:read` |
+| `GET` | `/api/graph/analytics` | Metrik topologi graf (density, components, hubs, bridges) terfilter ACL | `graph:read` |
 | `GET` | `/api/graph/export` | Ekspor subgraf & provenance dalam format `json` atau `markdown` | `graph:read` |
 | `GET` | `/api/graph/entities` | Daftar entitas terotorisasi untuk kontrol Path Finder | `graph:read` |
 | `GET` | `/api/graph/shortest-path` | Menelusuri jalur terpendek multi-hop antar entitas | `graph:read` |
@@ -245,6 +248,7 @@ Seluruh endpoint terproteksi memerlukan cookie sesi `HttpOnly` yang valid (diser
 | `POST` | `/api/graph/uncertain-matches/{match_id}/resolve` | Menyetujui penggabungan (*merge*) atau pemisahan entitas | `graph:resolve_entities` |
 | `GET` | `/api/graph/communities` | Mengambil ringkasan tematik komunitas terotorisasi | `graph:read` |
 | `POST` | `/api/query` | Menjalankan query RAG hibrida dengan `citation_verification` | `query:execute` |
+| `GET` | `/api/query/history` & `/api/query/history/{query_id}` | Riwayat query persisten & replay snapshot dengan re-validasi ACL | `query:execute` |
 | `GET` | `/api/jobs` & `/api/jobs/{job_id}` | Daftar & progres real-time pekerjaan ingesti dokumen | `jobs:read` |
 | `GET` | `/api/observability/logs` | Telemetry query terfilter peran & pengguna | `observability:read` |
 | `GET` / `PUT` | `/api/config` | Membaca atau memperbarui konfigurasi runtime per tenant | `config:read` / Admin |
@@ -252,20 +256,21 @@ Seluruh endpoint terproteksi memerlukan cookie sesi `HttpOnly` yang valid (diser
 | `POST` | `/api/users/{user_id}/revoke-sessions` | Mencabut seluruh sesi aktif user via rotasi `token_version` | `users:manage` (Admin) |
 | `GET` / `POST` / `DELETE` | `/api/api-keys` & `/api/api-keys/{key_id}` | Membuat, mendaftar, dan mencabut API Key dinamis SHA-256 | `users:manage` (Admin) |
 | `GET` | `/api/audit-logs` | Mengambil catatan log audit keamanan sistem | `audit:read` (Admin) |
-| `POST` | `/api/evaluation/run` | Menjalankan benchmark komparatif pada scope terotorisasi | `admin` / `analyst` |
+| `POST` | `/api/evaluation/run` | Menjalankan benchmark bawaan atau kustom (`CustomEvaluationRequest`) + `summary_deltas` | `admin` / `analyst` |
 
 ---
 
 ## 🧪 Pengujian Otomatis & Verifikasi CI/CD
 
-Proyek ini dilengkapi GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), `pyproject.toml`, `ruff`, `eslint`, serta **31 rangkaian pengujian otomatis** lintas 4 berkas tes:
+Proyek ini dilengkapi GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)), `pyproject.toml`, `ruff`, `eslint`, serta **36 rangkaian pengujian otomatis** lintas 5 berkas tes:
 - [`tests/test_graphrag_system.py`](tests/test_graphrag_system.py) (11 pengujian inti RAG, RBAC, ACL, sesi, dan UI)
 - [`tests/test_engineering_hardening.py`](tests/test_engineering_hardening.py) (10 pengujian produksi: fail-closed `SESSION_SECRET`, CORS, DB rate limiter, `token_version`, config persistence, SSRF, Multi-Hop Path Finder, resolusi `uncertain_matches`, bilingual ID+EN, async 202 jobs, migrasi `graphrag.db`)
 - [`tests/test_audit_fixes.py`](tests/test_audit_fixes.py) (7 pengujian regresi audit keamanan, isolasi config/eval/jobs/logs, concurrency SQLite/cache, serta passive-voice & grounding)
 - [`tests/test_enterprise_features.py`](tests/test_enterprise_features.py) (3 pengujian fitur enterprise: `citation_verification`, ekspor subgraf JSON/Markdown + ACL, CRUD/ACL/expiry/revoke dynamic API keys, dan kontrol renderer SVG)
+- [`tests/test_platform_v2_features.py`](tests/test_platform_v2_features.py) (5 pengujian platform v2: query history & ACL replay, document re-index & entities provenance, custom benchmark evaluation + `summary_deltas`, graph topology analytics + ACL, serta sinkronisasi UI v2)
 
 ```bash
-# Menjalankan seluruh 31 pengujian otomatis Python
+# Menjalankan seluruh 36 pengujian otomatis Python
 pytest -v
 
 # Linter Python & JavaScript, build Tailwind CSS, serta verifikasi sinkronisasi frontend -> public
@@ -333,7 +338,8 @@ Automated GraphRAG/
 │   ├── test_audit_fixes.py        # Regresi bug P0/P1 audit keamanan, concurrency, NLP, dan grounding
 │   ├── test_engineering_hardening.py # Pengujian hardening produksi, path finder, uncertain matches, async & migrasi
 │   ├── test_enterprise_features.py   # Pengujian citation verification, export subgraph, dynamic API keys & UI SVG
-│   └── test_graphrag_system.py    # Pengujian inti parsing, ekstraksi, entity resolution, RBAC, ACL, & UI
+│   ├── test_graphrag_system.py    # Pengujian inti parsing, ekstraksi, entity resolution, RBAC, ACL, & UI
+│   └── test_platform_v2_features.py  # Pengujian query history replay, re-index, custom eval, graph analytics & UI v2
 ├── .env.example                   # Template variabel lingkungan
 ├── .gitignore                     # Pengecualian Git (.env, database lokal, venv, cache)
 ├── .python-version                # Versi Python untuk build/deployment
